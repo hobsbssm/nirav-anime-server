@@ -17,15 +17,28 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
+/** SigV4 signing region derived from the endpoint host. Backblaze B2
+ *  endpoints look like s3.us-east-005.backblazeb2.com and REQUIRE that
+ *  region in the credential scope ('auto' → 403 SignatureDoesNotMatch,
+ *  live incident 2026-12-12). Cloudflare R2 uses 'auto'. */
+function deriveRegion(endpoint) {
+  let host = '';
+  try { host = new URL(endpoint).host; } catch { return 'auto'; }
+  const m = host.match(/^s3[.-]([a-z0-9-]+)\.(?:backblazeb2|amazonaws)\.com$/i);
+  if (m) return m[1];
+  return 'auto';
+}
+
 function backupConfig(env = process.env) {
   const endpoint = (env.BACKUP_S3_ENDPOINT || '').replace(/\/$/, '');
   const bucket = env.BACKUP_S3_BUCKET || '';
   const accessKey = env.S3_ACCESS_KEY_ID || '';
   const secretKey = env.S3_SECRET_ACCESS_KEY || '';
   if (!endpoint || !bucket || !accessKey || !secretKey) return null;
+  const envRegion = env.BACKUP_S3_REGION || '';
   return {
     endpoint, bucket, accessKey, secretKey,
-    region: env.BACKUP_S3_REGION || 'auto',
+    region: (envRegion && envRegion !== 'auto') ? envRegion : deriveRegion(endpoint),
     key: env.BACKUP_S3_KEY || 'nirav-backup/nirav.db',
     intervalSec: Math.max(60, parseInt(env.BACKUP_INTERVAL_SEC || '300', 10) || 300),
   };
@@ -67,7 +80,12 @@ async function downloadSnapshot(cfg, destFile, fetchImpl = fetch) {
   const url = objectUrl(cfg);
   const emptyHash = crypto.createHash('sha256').update('').digest('hex');
   const r = await fetchImpl(url, { method: 'GET', headers: s3Sign('GET', url, emptyHash, cfg) });
-  if (r.status === 404) return false;
+  // Empty bucket / no snapshot yet: B2 answers 403 (no List permission
+  // reveals existence) or 404. Either way: start fresh, never crash.
+  if (r.status === 404 || r.status === 403) {
+    console.log(`[persistence] no backup snapshot yet (HTTP ${r.status}), starting fresh`);
+    return false;
+  }
   if (!r.ok) throw new Error('backup download HTTP ' + r.status);
   const buf = Buffer.from(await r.arrayBuffer());
   if (buf.length < 100 || buf.subarray(0, 15).toString() !== 'SQLite format 3') {
@@ -79,15 +97,22 @@ async function downloadSnapshot(cfg, destFile, fetchImpl = fetch) {
   return true;
 }
 
-/** Restore before the DB is opened. Returns true when a snapshot was restored. */
+/** Restore before the DB is opened. Returns true when a snapshot was
+ *  restored. NEVER throws: any backup failure logs and the app starts
+ *  fresh — persistence must never take the server down. */
 async function restoreIfNeeded(dataDir, env = process.env, fetchImpl = fetch) {
-  const cfg = backupConfig(env);
-  if (!cfg) return false;
-  const dbFile = path.join(dataDir, 'nirav.db');
-  if (fs.existsSync(dbFile) && fs.statSync(dbFile).size > 0) return false;
-  const ok = await downloadSnapshot(cfg, dbFile, fetchImpl);
-  if (ok) console.log('[persistence] database restored from backup snapshot');
-  return ok;
+  try {
+    const cfg = backupConfig(env);
+    if (!cfg) return false;
+    const dbFile = path.join(dataDir, 'nirav.db');
+    if (fs.existsSync(dbFile) && fs.statSync(dbFile).size > 0) return false;
+    const ok = await downloadSnapshot(cfg, dbFile, fetchImpl);
+    if (ok) console.log('[persistence] database restored from backup snapshot');
+    return ok;
+  } catch (e) {
+    console.error('[persistence] restore failed, starting fresh:', e.message);
+    return false;
+  }
 }
 
 /** Periodic snapshot upload. db: node:sqlite DatabaseSync. */
@@ -118,4 +143,4 @@ function startBackups(db, dataDir, env = process.env, fetchImpl = fetch) {
   return { snapshot, stop: () => { clearInterval(timer); clearTimeout(first); } };
 }
 
-module.exports = { backupConfig, s3Sign, uploadSnapshot, downloadSnapshot, restoreIfNeeded, startBackups };
+module.exports = { backupConfig, deriveRegion, s3Sign, uploadSnapshot, downloadSnapshot, restoreIfNeeded, startBackups };
