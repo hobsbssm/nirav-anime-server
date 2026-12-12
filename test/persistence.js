@@ -74,5 +74,50 @@ const P = require('../src/persistence');
     arrayBuffer: async () => new TextEncoder().encode('not a db').buffer })) === false,
     'restore garbage snapshot never throws');
 
+  // --- 2026-12-12 reset incident regressions ---
+  // 403 SignatureDoesNotMatch is a REAL failure, recorded in status —
+  // not silently treated as "empty bucket".
+  const d403 = fs.mkdtempSync(path.join(os.tmpdir(), 'nirav-persist-403-'));
+  ok(await P.restoreIfNeeded(d403, b2env, async () => ({ ok: false, status: 403,
+    text: async () => '<Error><Code>SignatureDoesNotMatch</Code></Error>' })) === false,
+    'restore 403 signature error starts fresh but is not masked');
+  ok(P.getStatus().lastRestoreResult === 'failed' &&
+     P.getStatus().lastError.includes('SignatureDoesNotMatch'), 'health status exposes S3 error code');
+  // NoSuchKey = genuinely empty
+  const dEmpty = fs.mkdtempSync(path.join(os.tmpdir(), 'nirav-persist-nsk-'));
+  ok(await P.restoreIfNeeded(dEmpty, b2env, async () => ({ ok: false, status: 404,
+    text: async () => '<Error><Code>NoSuchKey</Code></Error>' })) === false &&
+     P.getStatus().lastRestoreResult === 'no-snapshot', 'NoSuchKey means empty bucket');
+  // endpoint pasted with bucket in path is normalised (no doubled bucket)
+  ok(P.backupConfig({ ...b2env, BACKUP_S3_ENDPOINT: 'https://s3.us-east-005.backblazeb2.com/nirav-backup' })
+     .endpoint === 'https://s3.us-east-005.backblazeb2.com', 'endpoint bucket-path normalised');
+  ok(P.backupConfig({ ...b2env, BACKUP_S3_ENDPOINT: 's3.us-east-005.backblazeb2.com' })
+     .endpoint.startsWith('https://'), 'endpoint scheme added');
+
+  // empty local DB (no admin) must NOT overwrite an existing snapshot
+  const dirG = fs.mkdtempSync(path.join(os.tmpdir(), 'nirav-persist-guard-'));
+  const dbG = new DatabaseSync(path.join(dirG, 'nirav.db'));
+  dbG.exec('CREATE TABLE admins(id INTEGER)'); // zero admins
+  const storeG = new Map([['/nirav-backup/nirav-backup/nirav.db', Buffer.from('good-snapshot')]]);
+  let putsG = 0;
+  const mockG = async (url, opts = {}) => {
+    if (opts.method === 'PUT') { putsG++; storeG.set(url.pathname, Buffer.from(opts.body)); return { ok: true, status: 200 }; }
+    if (opts.method === 'HEAD') return storeG.has(url.pathname)
+      ? { ok: true, status: 200, headers: { get: () => String(storeG.get(url.pathname).length) } }
+      : { ok: false, status: 404, text: async () => '' };
+    return { ok: false, status: 404, text: async () => '' };
+  };
+  const bkG = P.startBackups(dbG, dirG, b2env, mockG);
+  ok(await bkG.snapshot('test') === false && putsG === 0, 'empty DB never overwrites remote snapshot');
+  // once an admin exists, snapshot uploads + HEAD-verifies + status updates
+  dbG.prepare('INSERT INTO admins VALUES(1)').run();
+  ok(await bkG.snapshot('test') === true && putsG === 1, 'snapshot uploads after admin setup');
+  ok(P.getStatus().lastUploadAt && P.getStatus().uploads >= 1, 'status records upload');
+  // debounced schedule fires
+  P.scheduleSnapshot(10);
+  await new Promise((r) => setTimeout(r, 300));
+  ok(putsG === 2, 'scheduleSnapshot debounced upload fired');
+  bkG.stop(); dbG.close();
+
   console.log(`persistence tests: ${n}/${n} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

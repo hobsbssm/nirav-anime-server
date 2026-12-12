@@ -462,10 +462,19 @@ const MIME = { '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.webm': 'video/
   '.ts': 'video/mp2t', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp',
   '.srt': 'text/plain; charset=utf-8', '.vtt': 'text/vtt; charset=utf-8' };
 
+const persistence = require('./persistence');
 const server = http.createServer(async (req, res) => {
   stats.requests++;
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname.replace(/\/+$/, '') || '/';
+  // Any successful admin mutation → debounced DB snapshot within
+  // seconds, so a deploy can never again land in the 5-minute window
+  // and wipe the admin account/catalog (live incident 2026-12-12).
+  if (req.method !== 'GET' && p.startsWith('/api/admin/')) {
+    res.on('finish', () => {
+      if (res.statusCode >= 200 && res.statusCode < 300) persistence.scheduleSnapshot(2000);
+    });
+  }
   const q = Object.fromEntries(url.searchParams);
   const ip = req.socket.remoteAddress;
   try {
@@ -475,7 +484,8 @@ const server = http.createServer(async (req, res) => {
         setupRequired: db.prepare('SELECT COUNT(*) c FROM admins').get().c === 0,
         maintenance: getSetting('maintenance_mode', '0') === '1',
         push: { configured: fcm.configured(),
-          devices: db.prepare('SELECT COUNT(*) c FROM devices').get().c } });
+          devices: db.prepare('SELECT COUNT(*) c FROM devices').get().c },
+        backup: persistence.getStatus() });
     }
 
     // ---- web upload center (static, same server, no extra hosting) ----
@@ -704,6 +714,7 @@ const server = http.createServer(async (req, res) => {
       const info = db.prepare(`INSERT INTO admins(username,email,password_hash,role,created_at) VALUES(?,?,?,'super_admin',?)`)
         .run(b.username, b.email, hashPassword(b.password), now());
       audit({ id: Number(info.lastInsertRowid), username: b.username }, 'admin.setup', b.username, 'ok', ip);
+      persistence.scheduleSnapshot(500); // account must survive the very next deploy
       return send(res, 201, { ok: true, message: 'super admin created; now login' });
     }
     if (p === '/api/admin/login' && req.method === 'POST') {
