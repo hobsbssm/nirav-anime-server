@@ -147,7 +147,14 @@ module.exports = function createAi(ctx) {
     missing_episodes: { perm: 'episodes', write: false,
       desc: 'Report episodes awaiting an owner source (pending_source / review / published without sources).',
       params: {}, required: [],
-      run: async () => ({
+      run: async () => {
+        const animeCount = db.prepare('SELECT COUNT(*) c FROM anime WHERE deleted_at IS NULL').get().c;
+        const episodeCount = db.prepare('SELECT COUNT(*) c FROM episodes').get().c;
+        return {
+        catalog: { animeCount, episodeCount, empty: animeCount === 0 },
+        note: animeCount === 0
+          ? 'الكتالوج فارغ حاليًا: لا يوجد أي أنمي أو حلقات بعد، فلا حلقات ناقصة. اقترح على المالك إضافة أول أنمي (بحث AniList ثم بطاقة إضافة) أو رفع حلقاته لمجلده السحابي.'
+          : undefined,
         pendingSource: db.prepare(`SELECT e.id,e.number,a.title_ar,a.title_en FROM episodes e JOIN anime a ON a.id=e.anime_id
           WHERE e.state='pending_source' ORDER BY e.id DESC LIMIT 50`).all(),
         awaitingReview: db.prepare(`SELECT e.id,e.number,a.title_ar,a.title_en FROM episodes e JOIN anime a ON a.id=e.anime_id
@@ -155,7 +162,7 @@ module.exports = function createAi(ctx) {
         publishedNoSource: db.prepare(`SELECT e.id,e.number,a.title_ar,a.title_en FROM episodes e JOIN anime a ON a.id=e.anime_id
           WHERE e.state='published' AND NOT EXISTS(SELECT 1 FROM sources s WHERE s.episode_id=e.id AND s.enabled=1)
           ORDER BY e.id DESC LIMIT 50`).all(),
-      }) },
+        }; } },
     stats_summary: { perm: 'dashboard', write: false,
       desc: 'Real platform statistics summary (users, catalog, streams, downloads, failures).',
       params: {}, required: [],
@@ -382,14 +389,29 @@ module.exports = function createAi(ctx) {
   }
 
   // ---------- LLM providers ----------
-  async function callOpenAiCompatible(cfg, messages) {
-    const r = await fetch(`${cfg.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
-      body: JSON.stringify({ model: cfg.model, messages, tools: toolSchemas(), tool_choice: 'auto', temperature: 0.4 }),
-    });
+  // Server-side diagnostics only (Render logs). Never log keys/prompts.
+  function logAiError(where, e) {
+    const detail = String((e && e.detail) || (e && e.message) || e || '')
+      .replace(/key=[^&\s"']+/gi, 'key=***').slice(0, 400);
+    console.error(`[ai] ${where} failed status=${(e && e.status) || '-'} ${detail}`);
+  }
+  async function callOpenAiCompatible(cfg, messages, opts = {}) {
+    const payload = { model: cfg.model, messages: messages.map(({ _geminiParts, ...m }) => m), temperature: 0.4 };
+    if (!opts.noTools) { payload.tools = toolSchemas(); payload.tool_choice = 'auto'; }
+    let r;
+    try {
+      r = await fetch(`${cfg.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+        body: JSON.stringify(payload),
+      });
+    } catch (e) { e.network = true; throw e; }
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(`AI provider HTTP ${r.status}: ${JSON.stringify(data).slice(0, 200)}`);
+    if (!r.ok) {
+      const e = new Error(`AI provider HTTP ${r.status}`);
+      e.status = r.status; e.detail = JSON.stringify(data).slice(0, 500);
+      throw e;
+    }
     const msg = data.choices && data.choices[0] && data.choices[0].message;
     if (!msg) throw new Error('AI provider returned no message');
     return { content: msg.content || '',
@@ -405,32 +427,56 @@ module.exports = function createAi(ctx) {
     }
     return { type: 'OBJECT', properties: props, required };
   }
-  async function callGemini(cfg, messages, model = cfg.model) {
+  async function callGemini(cfg, messages, model = cfg.model, opts = {}) {
     const contents = [];
-    for (const m of messages) {
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
       if (m.role === 'system') continue;
       if (m.role === 'user') contents.push({ role: 'user', parts: [{ text: m.content }] });
       else if (m.role === 'assistant') {
+        // Gemini 3 REQUIRES the model's raw parts back verbatim — incl.
+        // thoughtSignature on functionCall parts — or the follow-up
+        // request is rejected 400 (live incident 2026-12-12: greeting
+        // worked, every tool question failed). Never rebuild these.
+        if (Array.isArray(m._geminiParts) && m._geminiParts.length) {
+          contents.push({ role: 'model', parts: m._geminiParts });
+          continue;
+        }
         const parts = [];
         if (m.content) parts.push({ text: m.content });
         for (const tc of (m.tool_calls || [])) parts.push({ functionCall: { name: tc.function.name,
           args: (() => { try { return JSON.parse(tc.function.arguments || '{}'); } catch { return {}; } })() } });
         if (parts.length) contents.push({ role: 'model', parts });
       } else if (m.role === 'tool') {
-        contents.push({ role: 'user', parts: [{ functionResponse: { name: m.name,
-          response: (() => { try { return JSON.parse(m.content); } catch { return { result: m.content }; } })() } }] });
+        // All functionResponses for one model turn go in ONE user content;
+        // response must be a Struct (plain object) — wrap arrays/primitives.
+        const parts = [];
+        while (i < messages.length && messages[i].role === 'tool') {
+          const tm = messages[i++];
+          let parsed; try { parsed = JSON.parse(tm.content); } catch { parsed = { result: tm.content }; }
+          const response = Array.isArray(parsed) ? { items: parsed }
+            : (parsed && typeof parsed === 'object') ? parsed : { result: parsed };
+          parts.push({ functionResponse: { name: tm.name, response } });
+        }
+        i--;
+        contents.push({ role: 'user', parts });
       }
     }
-    const r = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${cfg.apiKey}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-          contents,
-          tools: [{ functionDeclarations: Object.entries(TOOLS).map(([name, t]) => ({
-            name, description: t.desc, parameters: geminiSchema(t.params, t.required) })) }],
-          generationConfig: { temperature: 0.4 },
-        }) });
+    const payload = {
+      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      contents,
+      generationConfig: { temperature: 0.4 },
+    };
+    if (!opts.noTools) payload.tools = [{ functionDeclarations: Object.entries(TOOLS).map(([name, t]) => ({
+      name, description: t.desc, parameters: geminiSchema(t.params, t.required) })) }];
+    let r;
+    try {
+      r = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey },
+          body: JSON.stringify(payload) });
+    } catch (e) { e.network = true; throw e; }
     const data = await r.json().catch(() => ({}));
     if (!r.ok) {
       const e = new Error(`Gemini HTTP ${r.status}`);
@@ -442,6 +488,7 @@ module.exports = function createAi(ctx) {
       data.candidates[0].content.parts) || [];
     return {
       content: parts.filter((p) => p.text).map((p) => p.text).join(''),
+      rawParts: parts, // echoed verbatim next turn (thoughtSignature!)
       toolCalls: parts.filter((p) => p.functionCall).map((p, i) => ({
         id: `gemini-${Date.now()}-${i}`, name: p.functionCall.name, args: p.functionCall.args || {} })),
     };
@@ -451,16 +498,17 @@ module.exports = function createAi(ctx) {
   // model Google suggests in its error, then a static fallback chain.
   const GEMINI_FALLBACKS = ['gemini-3.5-flash-lite', 'gemini-3.5-flash',
     'gemini-2.5-flash-lite', 'gemini-2.0-flash-lite', 'gemini-2.0-flash'];
-  async function callGeminiWithFallback(cfg, messages) {
+  async function callGeminiWithFallback(cfg, messages, opts = {}) {
     const tried = new Set();
     let model = cfg.model;
     for (;;) {
       tried.add(model);
-      try { return await callGemini(cfg, messages, model); }
+      try { return await callGemini(cfg, messages, model, opts); }
       catch (e) {
         const unavailable = e.status === 404 ||
           /no longer available|not found|not supported/i.test(e.detail || '');
         if (!unavailable) throw e;
+        logAiError(`gemini model ${model} unavailable, falling back`, e);
         const suggested = /models\/([a-z0-9.\-]+)/i.exec(e.detail || '');
         const next = (suggested && !tried.has(suggested[1]) && suggested[1]) ||
           GEMINI_FALLBACKS.find((m) => !tried.has(m));
@@ -469,8 +517,34 @@ module.exports = function createAi(ctx) {
       }
     }
   }
-  const callLlm = (cfg, messages) =>
-    cfg.provider === 'gemini' ? callGeminiWithFallback(cfg, messages) : callOpenAiCompatible(cfg, messages);
+  const callLlm = (cfg, messages, opts) =>
+    cfg.provider === 'gemini' ? callGeminiWithFallback(cfg, messages, opts) : callOpenAiCompatible(cfg, messages, opts);
+
+  // Deterministic Arabic summary from executed read-tool results — used
+  // when the provider fails AFTER tools ran, so the owner still gets the
+  // real answer instead of a generic error.
+  function summarizeToolResults(results) {
+    const lines = [];
+    for (const { name, result } of results) {
+      if (!result || result.error) continue;
+      if (name === 'missing_episodes') {
+        if (result.catalog && result.catalog.empty) {
+          lines.push('راجعت الحلقات الناقصة: الكتالوج فارغ حاليًا — لا يوجد أي أنمي أو حلقات بعد، فلا توجد حلقات ناقصة. أضف أول أنمي من قسم الأنمي (أو اطلب مني البحث في AniList وإضافته)، وارفع حلقاتك لمجلدك السحابي أو اربط مصدرك، وبعدها أتابع الناقص تلقائيًا.');
+        } else {
+          const p = (result.pendingSource || []).length, rv = (result.awaitingReview || []).length,
+            ns = (result.publishedNoSource || []).length;
+          const fmt = (arr) => arr.slice(0, 10).map((e) => `• ${e.title_ar || e.title_en || 'أنمي'} — الحلقة ${e.number}`).join('\n');
+          lines.push(`راجعت الحلقات الناقصة:\n- بانتظار المصدر: ${p}${p ? '\n' + fmt(result.pendingSource) : ''}\n- بانتظار المراجعة: ${rv}${rv ? '\n' + fmt(result.awaitingReview) : ''}\n- منشورة بدون مصدر: ${ns}${ns ? '\n' + fmt(result.publishedNoSource) : ''}`);
+          if (!p && !rv && !ns) lines.push('لا توجد حلقات ناقصة — كل شيء مكتمل ✅');
+        }
+      } else if (name === 'list_anime' && Array.isArray(result)) {
+        lines.push(result.length
+          ? 'الأنمي في كتالوجك:\n' + result.slice(0, 15).map((x) => `• ${x.title_ar || x.title_en} (${x.episode_rows} حلقة)`).join('\n')
+          : 'الكتالوج فارغ حاليًا — لا يوجد أي أنمي بعد.');
+      }
+    }
+    return lines.join('\n\n');
+  }
 
   const SETUP = {
     configured: false,
@@ -520,6 +594,7 @@ module.exports = function createAi(ctx) {
 
       const messages = [{ role: 'system', content: SYSTEM_PROMPT }, ...history];
       const proposed = [];
+      const toolResults = [];
       try {
         for (let step = 0; step < 6; step++) {
           const out = await callLlm(cfg, messages);
@@ -529,23 +604,52 @@ module.exports = function createAi(ctx) {
             return true;
           }
           messages.push({ role: 'assistant', content: out.content || '',
+            _geminiParts: out.rawParts,
             tool_calls: out.toolCalls.map((tc) => ({ id: tc.id, type: 'function',
               function: { name: tc.name, arguments: JSON.stringify(tc.args) } })) });
           for (const tc of out.toolCalls) {
             const result = await executeTool(tc.name, tc.args || {}, a, ip, proposed);
+            toolResults.push({ name: tc.name, result });
             messages.push({ role: 'tool', tool_call_id: tc.id, name: tc.name,
               content: JSON.stringify(result).slice(0, 6000) });
           }
         }
         audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'step-limit', ip);
-        send(res, 200, { reply: 'نفّذت عدة خطوات — راجع بطاقات الإجراءات إن وجدت، وكلّمني لو تبغى أكمّل.', actions: proposed });
+        send(res, 200, { reply: summarizeToolResults(toolResults) ||
+          'نفّذت عدة خطوات — راجع بطاقات الإجراءات إن وجدت، وكلّمني لو تبغى أكمّل.', actions: proposed });
       } catch (e) {
+        logAiError(`ai.chat ${cfg.provider}/${cfg.model}`, e);
+        // Provider failed AFTER read tools ran -> answer from real data.
+        const local = summarizeToolResults(toolResults);
+        if (local) {
+          audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'fallback-local', ip);
+          send(res, 200, { reply: local, actions: proposed });
+          return true;
+        }
+        // Tool-calling request rejected (e.g. schema 400) -> retry once
+        // WITHOUT tools so the owner still gets a useful reply.
+        if (!toolResults.length && (e.status === 400 || e.status === 422)) {
+          try {
+            const out = await callLlm(cfg, messages, { noTools: true });
+            if (out.content) {
+              audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'fallback-notools', ip);
+              send(res, 200, { reply: out.content, actions: proposed });
+              return true;
+            }
+          } catch (e2) { logAiError('ai.chat no-tools retry', e2); }
+        }
         audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'failed', ip);
-        const friendly = e.status === 429
-          ? 'المساعد وصل لحد الاستخدام المجاني مؤقتًا — انتظر قليلًا وحاول من جديد'
-          : e.status === 404
-            ? 'نموذج الذكاء الاصطناعي غير متاح حاليًا — جرّبنا البدائل، حاول بعد قليل'
-            : 'تعذّر الوصول لمزوّد الذكاء الاصطناعي حاليًا — حاول من جديد بعد قليل';
+        const friendly = e.network
+          ? 'تعذّر الاتصال بمزوّد الذكاء الاصطناعي (مشكلة شبكة في السيرفر) — حاول من جديد بعد قليل'
+          : e.status === 429
+            ? 'المساعد وصل لحد الاستخدام المجاني مؤقتًا — انتظر قليلًا وحاول من جديد'
+            : e.status === 404
+              ? 'نموذج الذكاء الاصطناعي غير متاح حاليًا — جرّبنا البدائل، حاول بعد قليل'
+              : e.status === 400 || e.status === 422
+                ? 'مزوّد الذكاء الاصطناعي رفض صيغة الطلب — سجّلنا الخطأ في السيرفر، جرّب صياغة أبسط أو حاول بعد قليل'
+                : e.status === 401 || e.status === 403
+                  ? 'مفتاح الذكاء الاصطناعي في السيرفر غير مقبول — يحتاج تجديد المفتاح في إعدادات السيرفر'
+                  : 'تعذّر الوصول لمزوّد الذكاء الاصطناعي حاليًا — حاول من جديد بعد قليل';
         err(res, 502, friendly);
       }
       return true;
