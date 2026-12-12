@@ -168,7 +168,8 @@ module.exports = function createAutomation(ctx) {
     const accessKey = process.env.S3_ACCESS_KEY_ID, secretKey = process.env.S3_SECRET_ACCESS_KEY;
     if (!accessKey || !secretKey) throw new Error('S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY env not set');
     if (!cfg.endpoint || !cfg.bucket) throw new Error('endpoint and bucket required in source config');
-    const region = cfg.region || 'auto';
+    const region = (cfg.region && cfg.region !== 'auto')
+      ? cfg.region : require('./persistence').deriveRegion(cfg.endpoint);
     const u = new URL(`${cfg.endpoint.replace(/\/$/, '')}/${cfg.bucket}`);
     u.searchParams.set('list-type', '2');
     if (cfg.prefix) u.searchParams.set('prefix', cfg.prefix);
