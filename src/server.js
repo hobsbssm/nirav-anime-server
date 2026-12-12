@@ -1,0 +1,737 @@
+'use strict';
+/*
+ * NIRAV Anime — backend server (owner library platform).
+ * Zero npm dependencies: Node >= 22 built-ins only (node:http, node:sqlite, node:crypto).
+ * Manages the OWNER's catalog and authorized sources only.
+ * No scrapers, no third-party stream aggregation, no fake data.
+ */
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+const PORT = parseInt(process.env.PORT || '3000', 10);
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
+const UPLOAD_DIR = process.env.UPLOAD_DIR || path.join(DATA_DIR, 'uploads');
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, '');
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
+const db = new DatabaseSync(path.join(DATA_DIR, 'nirav.db'));
+db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
+
+// ---------- schema ----------
+db.exec(`
+CREATE TABLE IF NOT EXISTS admins(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'admin', active INTEGER NOT NULL DEFAULT 1,
+  must_change_password INTEGER NOT NULL DEFAULT 0, token_version INTEGER NOT NULL DEFAULT 1,
+  failed_logins INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, last_login_at TEXT);
+CREATE TABLE IF NOT EXISTS anime(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, title_ar TEXT, title_en TEXT, title_jp TEXT, title_alt TEXT,
+  synopsis TEXT, year INTEGER, season TEXT, type TEXT DEFAULT 'TV', genres TEXT DEFAULT '[]',
+  studio TEXT, rating REAL, episode_count INTEGER, status TEXT DEFAULT 'ongoing',
+  poster_url TEXT, banner_url TEXT, featured INTEGER DEFAULT 0, rank INTEGER DEFAULT 0,
+  visible INTEGER DEFAULT 1, downloads_enabled INTEGER DEFAULT 1, deleted_at TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS episodes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, anime_id INTEGER NOT NULL REFERENCES anime(id),
+  number REAL NOT NULL, title TEXT, release_date TEXT, duration_min INTEGER, thumbnail_url TEXT,
+  op_start INTEGER, op_end INTEGER, ed_start INTEGER, ed_end INTEGER,
+  state TEXT DEFAULT 'published', scheduled_at TEXT, special INTEGER DEFAULT 0,
+  downloads_enabled INTEGER DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sources(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER NOT NULL REFERENCES episodes(id),
+  server_name TEXT NOT NULL, url TEXT NOT NULL, kind TEXT DEFAULT 'direct', quality TEXT DEFAULT '720p',
+  priority INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1, download_allowed INTEGER DEFAULT 1,
+  last_test_at TEXT, last_test_ok INTEGER, last_test_ms INTEGER, fail_count INTEGER DEFAULT 0,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS subtitles(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER NOT NULL REFERENCES episodes(id),
+  language TEXT NOT NULL, format TEXT DEFAULT 'srt', url TEXT NOT NULL, offset_ms INTEGER DEFAULT 0,
+  enabled INTEGER DEFAULT 1, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS homepage_sections(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE NOT NULL, title_ar TEXT, title_en TEXT,
+  kind TEXT DEFAULT 'anime_list', anime_ids TEXT DEFAULT '[]', sort_order INTEGER DEFAULT 0,
+  visible INTEGER DEFAULT 1);
+CREATE TABLE IF NOT EXISTS announcements(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT DEFAULT 'general', title TEXT NOT NULL, body TEXT,
+  image_url TEXT, audience TEXT DEFAULT 'all', anime_id INTEGER, episode_id INTEGER,
+  scheduled_at TEXT, published INTEGER DEFAULT 1, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL, status TEXT DEFAULT 'active', created_at TEXT NOT NULL, last_seen_at TEXT);
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, anime_id INTEGER, episode_id INTEGER,
+  user_id INTEGER, quality TEXT, device TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audit_log(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER, admin_name TEXT, action TEXT NOT NULL,
+  target TEXT, result TEXT DEFAULT 'ok', ip TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS login_history(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER, username TEXT, ok INTEGER, ip TEXT, created_at TEXT NOT NULL);
+`);
+
+// JWT secret: env or generated once and persisted in DB (never in source).
+let JWT_SECRET = process.env.JWT_SECRET || '';
+if (!JWT_SECRET) {
+  const row = db.prepare("SELECT value FROM settings WHERE key='_jwt_secret'").get();
+  if (row) JWT_SECRET = row.value;
+  else {
+    JWT_SECRET = crypto.randomBytes(48).toString('hex');
+    db.prepare("INSERT INTO settings(key,value) VALUES('_jwt_secret',?)").run(JWT_SECRET);
+  }
+}
+
+const now = () => new Date().toISOString();
+const ROLES = ['super_admin', 'admin', 'anime_manager', 'episode_manager', 'streaming_manager', 'moderator', 'analytics_viewer'];
+const PERMS = {
+  super_admin: ['*'],
+  admin: ['dashboard', 'anime', 'episodes', 'sources', 'subtitles', 'homepage', 'announcements', 'users', 'analytics', 'audit', 'settings', 'upload', 'monitoring'],
+  anime_manager: ['dashboard', 'anime', 'homepage'],
+  episode_manager: ['dashboard', 'episodes', 'subtitles', 'upload'],
+  streaming_manager: ['dashboard', 'sources', 'subtitles', 'monitoring'],
+  moderator: ['dashboard', 'users', 'announcements'],
+  analytics_viewer: ['dashboard', 'analytics'],
+};
+const can = (role, perm) => (PERMS[role] || []).includes('*') || (PERMS[role] || []).includes(perm);
+
+// ---------- crypto helpers ----------
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.pbkdf2Sync(pw, salt, 210000, 32, 'sha256');
+  return `pbkdf2$210000$${salt.toString('base64')}$${hash.toString('base64')}`;
+}
+function verifyPassword(pw, stored) {
+  try {
+    const [, iter, saltB64, hashB64] = stored.split('$');
+    const hash = crypto.pbkdf2Sync(pw, Buffer.from(saltB64, 'base64'), parseInt(iter, 10), 32, 'sha256');
+    return crypto.timingSafeEqual(hash, Buffer.from(hashB64, 'base64'));
+  } catch { return false; }
+}
+const b64u = (buf) => Buffer.from(buf).toString('base64url');
+function signJwt(payload, ttlSec) {
+  const head = b64u(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const body = b64u(JSON.stringify({ ...payload, iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + ttlSec }));
+  const sig = crypto.createHmac('sha256', JWT_SECRET).update(`${head}.${body}`).digest('base64url');
+  return `${head}.${body}.${sig}`;
+}
+function verifyJwt(token) {
+  try {
+    const [head, body, sig] = token.split('.');
+    const expect = crypto.createHmac('sha256', JWT_SECRET).update(`${head}.${body}`).digest('base64url');
+    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect))) return null;
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString());
+    if (payload.exp < Math.floor(Date.now() / 1000)) return null;
+    return payload;
+  } catch { return null; }
+}
+
+// ---------- http helpers ----------
+const stats = { startedAt: Date.now(), requests: 0, errors: 0 };
+function send(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS' });
+  res.end(body);
+}
+const err = (res, code, msg) => { stats.errors++; send(res, code, { error: msg }); };
+function readBody(req, limit = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let size = 0;
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('body too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+async function readJson(req) {
+  const buf = await readBody(req);
+  if (!buf.length) return {};
+  return JSON.parse(buf.toString('utf8'));
+}
+function audit(admin, action, target, result, ip) {
+  db.prepare('INSERT INTO audit_log(admin_id,admin_name,action,target,result,ip,created_at) VALUES(?,?,?,?,?,?,?)')
+    .run(admin ? admin.id : null, admin ? admin.username : null, action, target || null, result || 'ok', ip || null, now());
+}
+function getSetting(key, def) {
+  const r = db.prepare('SELECT value FROM settings WHERE key=?').get(key);
+  return r ? r.value : def;
+}
+function publicAnime(a) { return { ...a, genres: safeJson(a.genres, []) }; }
+function safeJson(s, def) { try { return JSON.parse(s); } catch { return def; } }
+
+// rate limiting (login): per ip+username
+const loginAttempts = new Map();
+function rateLimited(key) {
+  const t = Date.now(); const arr = (loginAttempts.get(key) || []).filter((x) => t - x < 15 * 60 * 1000);
+  loginAttempts.set(key, arr);
+  return arr.length >= 10;
+}
+function recordAttempt(key) {
+  const arr = loginAttempts.get(key) || []; arr.push(Date.now()); loginAttempts.set(key, arr);
+}
+
+function authAdmin(req) {
+  const h = req.headers.authorization || '';
+  if (!h.startsWith('Bearer ')) return null;
+  const p = verifyJwt(h.slice(7));
+  if (!p || p.kind !== 'admin') return null;
+  const admin = db.prepare('SELECT * FROM admins WHERE id=? AND active=1').get(p.sub);
+  if (!admin || admin.token_version !== p.tv) return null;
+  return admin;
+}
+function requirePerm(req, res, perm) {
+  const admin = authAdmin(req);
+  if (!admin) { err(res, 401, 'unauthorized'); return null; }
+  if (!can(admin.role, perm)) { err(res, 403, 'forbidden'); return null; }
+  return admin;
+}
+
+const automation = require('./automation')({ db, now, getSetting, audit, UPLOAD_DIR, PUBLIC_BASE_URL, send, err, readJson, requirePerm, verifyJwt });
+
+// generic CRUD helper
+function crud(table, fields, opts = {}) {
+  return {
+    list(req, res, q) {
+      const where = []; const args = [];
+      if (opts.softDelete) where.push('deleted_at IS NULL');
+      for (const f of (opts.filters || [])) if (q[f] !== undefined) { where.push(`${f}=?`); args.push(q[f]); }
+      if (opts.search && q.search) {
+        where.push(`(${opts.search.map((c) => `${c} LIKE ?`).join(' OR ')})`);
+        opts.search.forEach(() => args.push(`%${q.search}%`));
+      }
+      const limit = Math.min(parseInt(q.limit || '100', 10) || 100, 500);
+      const offset = parseInt(q.offset || '0', 10) || 0;
+      const sql = `SELECT * FROM ${table} ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY ${opts.order || 'id DESC'} LIMIT ? OFFSET ?`;
+      const rows = db.prepare(sql).all(...args, limit, offset);
+      const total = db.prepare(`SELECT COUNT(*) c FROM ${table} ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`).get(...args).c;
+      send(res, 200, { items: rows.map(opts.map || ((r) => r)), total });
+    },
+    get(req, res, id) {
+      const row = db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(id);
+      if (!row) return err(res, 404, 'not found');
+      send(res, 200, (opts.map || ((r) => r))(row));
+    },
+    create(req, res, body, admin) {
+      const cols = fields.filter((f) => body[f] !== undefined);
+      if (opts.required) for (const r of opts.required) if (body[r] === undefined || body[r] === '') return err(res, 400, `missing ${r}`);
+      const vals = cols.map((f) => (f === 'genres' && Array.isArray(body[f])) ? JSON.stringify(body[f]) : body[f]);
+      const stamps = (opts.stamps === false ? [] : (opts.stamps || ['created_at', 'updated_at'])).filter((c) => !cols.includes(c));
+      const allCols = [...cols, ...stamps]; const allVals = [...vals, ...stamps.map(() => now())];
+      const info = db.prepare(`INSERT INTO ${table}(${allCols.join(',')}) VALUES(${allCols.map(() => '?').join(',')})`).run(...allVals);
+      audit(admin, `${table}.create`, String(info.lastInsertRowid), 'ok', req.socket.remoteAddress);
+      const row = db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(info.lastInsertRowid);
+      send(res, 201, (opts.map || ((r) => r))(row));
+    },
+    update(req, res, id, body, admin) {
+      const cols = fields.filter((f) => body[f] !== undefined);
+      if (!cols.length) return err(res, 400, 'nothing to update');
+      const sets = cols.map((f) => `${f}=?`);
+      const vals = cols.map((f) => (f === 'genres' && Array.isArray(body[f])) ? JSON.stringify(body[f]) : body[f]);
+      if (opts.stamps === undefined) { sets.push('updated_at=?'); vals.push(now()); }
+      const info = db.prepare(`UPDATE ${table} SET ${sets.join(',')} WHERE id=?`).run(...vals, id);
+      if (!info.changes) return err(res, 404, 'not found');
+      audit(admin, `${table}.update`, String(id), 'ok', req.socket.remoteAddress);
+      const row = db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(id);
+      send(res, 200, (opts.map || ((r) => r))(row));
+    },
+    remove(req, res, id, admin) {
+      let info;
+      if (opts.softDelete) info = db.prepare(`UPDATE ${table} SET deleted_at=? WHERE id=? AND deleted_at IS NULL`).run(now(), id);
+      else info = db.prepare(`DELETE FROM ${table} WHERE id=?`).run(id);
+      if (!info.changes) return err(res, 404, 'not found');
+      audit(admin, `${table}.delete`, String(id), 'ok', req.socket.remoteAddress);
+      send(res, 200, { ok: true });
+    },
+  };
+}
+
+const animeCrud = crud('anime',
+  ['title_ar', 'title_en', 'title_jp', 'title_alt', 'synopsis', 'year', 'season', 'type', 'genres', 'studio', 'rating', 'episode_count', 'status', 'poster_url', 'banner_url', 'featured', 'rank', 'visible', 'downloads_enabled', 'anilist_id'],
+  { softDelete: true, search: ['title_ar', 'title_en', 'title_jp'], map: publicAnime, order: 'rank ASC, id DESC' });
+const episodeCrud = crud('episodes',
+  ['anime_id', 'number', 'title', 'release_date', 'duration_min', 'thumbnail_url', 'op_start', 'op_end', 'ed_start', 'ed_end', 'state', 'scheduled_at', 'special', 'downloads_enabled'],
+  { required: ['anime_id', 'number'], filters: ['anime_id', 'state'], order: 'anime_id ASC, number ASC' });
+const sourceCrud = crud('sources',
+  ['episode_id', 'server_name', 'url', 'kind', 'quality', 'priority', 'enabled', 'download_allowed'],
+  { required: ['episode_id', 'server_name', 'url'], filters: ['episode_id', 'enabled'], order: 'priority ASC, id ASC' });
+const subtitleCrud = crud('subtitles',
+  ['episode_id', 'language', 'format', 'url', 'offset_ms', 'enabled'],
+  { required: ['episode_id', 'language', 'url'], filters: ['episode_id'], stamps: ['created_at'] });
+const announcementCrud = crud('announcements',
+  ['kind', 'title', 'body', 'image_url', 'audience', 'anime_id', 'episode_id', 'scheduled_at', 'published'],
+  { required: ['title'], order: 'id DESC', stamps: ['created_at'] });
+const sectionCrud = crud('homepage_sections',
+  ['key', 'title_ar', 'title_en', 'kind', 'anime_ids', 'sort_order', 'visible'],
+  { required: ['key'], stamps: false, order: 'sort_order ASC' });
+
+// default homepage sections (structure only, no fake content)
+if (db.prepare('SELECT COUNT(*) c FROM homepage_sections').get().c === 0) {
+  const ins = db.prepare('INSERT INTO homepage_sections(key,title_ar,title_en,kind,anime_ids,sort_order,visible) VALUES(?,?,?,?,?,?,1)');
+  [['hero', 'المميز', 'Featured', 'hero'], ['latest', 'أحدث الحلقات', 'Latest Episodes', 'latest_episodes'],
+   ['popular', 'الأكثر مشاهدة', 'Most Watched', 'popular'], ['seasonal', 'أنمي الموسم', 'Seasonal', 'seasonal'],
+   ['upcoming', 'القادم قريبًا', 'Upcoming', 'upcoming'], ['top_rated', 'الأعلى تقييمًا', 'Top Rated', 'top_rated']]
+    .forEach((s, i) => ins.run(s[0], s[1], s[2], s[3], '[]', i));
+}
+
+function dashboardData() {
+  const c = (sql, ...a) => db.prepare(sql).get(...a).c;
+  const today = new Date().toISOString().slice(0, 10);
+  const weekAgo = new Date(Date.now() - 7 * 864e5).toISOString();
+  return {
+    totalUsers: c('SELECT COUNT(*) c FROM users'),
+    activeUsers7d: c('SELECT COUNT(DISTINCT user_id) c FROM events WHERE user_id IS NOT NULL AND created_at>=?', weekAgo),
+    totalAnime: c('SELECT COUNT(*) c FROM anime WHERE deleted_at IS NULL'),
+    totalEpisodes: c('SELECT COUNT(*) c FROM episodes'),
+    totalSources: c('SELECT COUNT(*) c FROM sources'),
+    totalDownloads: c("SELECT COUNT(*) c FROM events WHERE type='download'"),
+    totalStreams: c("SELECT COUNT(*) c FROM events WHERE type='stream_start'"),
+    streamFailures: c("SELECT COUNT(*) c FROM events WHERE type='stream_fail'"),
+    downloadFailures: c("SELECT COUNT(*) c FROM events WHERE type='download_fail'"),
+    newUsersToday: c('SELECT COUNT(*) c FROM users WHERE substr(created_at,1,10)=?', today),
+    newUsersWeek: c('SELECT COUNT(*) c FROM users WHERE created_at>=?', weekAgo),
+    mostWatched: db.prepare(`SELECT a.id,a.title_ar,a.title_en,a.poster_url,COUNT(e.id) views FROM events e
+      JOIN anime a ON a.id=e.anime_id WHERE e.type IN ('view','stream_start') GROUP BY a.id ORDER BY views DESC LIMIT 10`).all(),
+    mostWatchedEpisodes: db.prepare(`SELECT ep.id,ep.number,ep.anime_id,COUNT(e.id) views FROM events e
+      JOIN episodes ep ON ep.id=e.episode_id WHERE e.type IN ('view','stream_start') GROUP BY ep.id ORDER BY views DESC LIMIT 10`).all(),
+    dailyActive: db.prepare(`SELECT substr(created_at,1,10) day, COUNT(DISTINCT user_id) users, COUNT(*) events
+      FROM events WHERE created_at>=? GROUP BY day ORDER BY day`).all(new Date(Date.now() - 30 * 864e5).toISOString()),
+    qualityDistribution: db.prepare(`SELECT quality, COUNT(*) c FROM events WHERE quality IS NOT NULL GROUP BY quality`).all(),
+    apiStatus: 'ok', dbStatus: 'ok', uptimeSec: Math.floor((Date.now() - stats.startedAt) / 1000),
+  };
+}
+
+const MIME = { '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.webm': 'video/webm', '.m3u8': 'application/vnd.apple.mpegurl',
+  '.ts': 'video/mp2t', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp',
+  '.srt': 'text/plain; charset=utf-8', '.vtt': 'text/vtt; charset=utf-8' };
+
+const server = http.createServer(async (req, res) => {
+  stats.requests++;
+  const url = new URL(req.url, 'http://localhost');
+  const p = url.pathname.replace(/\/+$/, '') || '/';
+  const q = Object.fromEntries(url.searchParams);
+  const ip = req.socket.remoteAddress;
+  try {
+    if (req.method === 'OPTIONS') return send(res, 200, { ok: true });
+    if (p === '/' || p === '/api/health') {
+      return send(res, 200, { service: 'nirav-anime-server', status: 'ok', version: '1.0.0',
+        setupRequired: db.prepare('SELECT COUNT(*) c FROM admins').get().c === 0,
+        maintenance: getSetting('maintenance_mode', '0') === '1' });
+    }
+
+    // ---- media files (uploaded owner files, Range streaming) ----
+    if (p.startsWith('/media/') && req.method === 'GET') {
+      const name = path.basename(decodeURIComponent(p.slice(7)));
+      const file = path.join(UPLOAD_DIR, name);
+      if (!fs.existsSync(file)) return err(res, 404, 'not found');
+      const size = fs.statSync(file).size;
+      const type = MIME[path.extname(name).toLowerCase()] || 'application/octet-stream';
+      const range = req.headers.range;
+      if (range) {
+        const m = /bytes=(\d*)-(\d*)/.exec(range);
+        let start = m[1] ? parseInt(m[1], 10) : 0;
+        let end = m[2] ? parseInt(m[2], 10) : size - 1;
+        if (start >= size) { res.writeHead(416); return res.end(); }
+        end = Math.min(end, size - 1);
+        res.writeHead(206, { 'Content-Type': type, 'Content-Range': `bytes ${start}-${end}/${size}`,
+          'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1, 'Access-Control-Allow-Origin': '*' });
+        return fs.createReadStream(file, { start, end }).pipe(res);
+      }
+      res.writeHead(200, { 'Content-Type': type, 'Content-Length': size, 'Accept-Ranges': 'bytes', 'Access-Control-Allow-Origin': '*' });
+      return fs.createReadStream(file).pipe(res);
+    }
+
+    // ================= PUBLIC API (viewer app) =================
+    if (await automation.handlePublic(req, res, p, q)) return;
+    if (p === '/api/public/homepage' && req.method === 'GET') {
+      const sections = db.prepare('SELECT * FROM homepage_sections WHERE visible=1 ORDER BY sort_order').all();
+      const out = sections.map((s) => {
+        let items = [];
+        if (s.kind === 'hero') items = db.prepare('SELECT * FROM anime WHERE visible=1 AND deleted_at IS NULL AND featured=1 ORDER BY rank,id DESC LIMIT 10').all();
+        else if (s.kind === 'popular') items = db.prepare(`SELECT a.* FROM anime a LEFT JOIN events e ON e.anime_id=a.id AND e.type IN ('view','stream_start')
+          WHERE a.visible=1 AND a.deleted_at IS NULL GROUP BY a.id ORDER BY COUNT(e.id) DESC LIMIT 20`).all();
+        else if (s.kind === 'top_rated') items = db.prepare('SELECT * FROM anime WHERE visible=1 AND deleted_at IS NULL ORDER BY rating DESC LIMIT 20').all();
+        else if (s.kind === 'upcoming') items = db.prepare("SELECT * FROM anime WHERE visible=1 AND deleted_at IS NULL AND status='upcoming' ORDER BY id DESC LIMIT 20").all();
+        else if (s.kind === 'latest_episodes') items = db.prepare(`SELECT a.* FROM anime a JOIN episodes e ON e.anime_id=a.id
+          WHERE a.visible=1 AND a.deleted_at IS NULL AND e.state='published' GROUP BY a.id ORDER BY MAX(e.created_at) DESC LIMIT 20`).all();
+        else if (s.kind === 'seasonal') items = db.prepare("SELECT * FROM anime WHERE visible=1 AND deleted_at IS NULL AND status='ongoing' ORDER BY id DESC LIMIT 20").all();
+        else { const ids = safeJson(s.anime_ids, []); if (ids.length) items = db.prepare(`SELECT * FROM anime WHERE id IN (${ids.map(() => '?').join(',')}) AND visible=1 AND deleted_at IS NULL`).all(...ids); }
+        return { key: s.key, titleAr: s.title_ar, titleEn: s.title_en, kind: s.kind, items: items.map(publicAnime) };
+      });
+      const announcements = db.prepare("SELECT * FROM announcements WHERE published=1 AND (scheduled_at IS NULL OR scheduled_at<=?) ORDER BY id DESC LIMIT 10").all(now());
+      return send(res, 200, { sections: out, announcements,
+        settings: { appName: getSetting('app_name', 'NIRAV Anime'), maintenance: getSetting('maintenance_mode', '0') === '1',
+          downloadsEnabled: getSetting('downloads_enabled', '1') === '1' } });
+    }
+    if (p === '/api/public/anime' && req.method === 'GET') {
+      const where = ['visible=1', 'deleted_at IS NULL']; const args = [];
+      if (q.search) { where.push('(title_ar LIKE ? OR title_en LIKE ? OR title_jp LIKE ? OR title_alt LIKE ?)'); for (let i = 0; i < 4; i++) args.push(`%${q.search}%`); }
+      if (q.genre) { where.push('genres LIKE ?'); args.push(`%"${q.genre}"%`); }
+      if (q.year) { where.push('year=?'); args.push(parseInt(q.year, 10)); }
+      if (q.season) { where.push('season=?'); args.push(q.season); }
+      if (q.status) { where.push('status=?'); args.push(q.status); }
+      if (q.type) { where.push('type=?'); args.push(q.type); }
+      const limit = Math.min(parseInt(q.limit || '30', 10) || 30, 100);
+      const offset = ((parseInt(q.page || '1', 10) || 1) - 1) * limit;
+      const rows = db.prepare(`SELECT * FROM anime WHERE ${where.join(' AND ')} ORDER BY rank ASC, id DESC LIMIT ? OFFSET ?`).all(...args, limit, offset);
+      const total = db.prepare(`SELECT COUNT(*) c FROM anime WHERE ${where.join(' AND ')}`).get(...args).c;
+      return send(res, 200, { items: rows.map(publicAnime), total, page: parseInt(q.page || '1', 10) || 1 });
+    }
+    let m = /^\/api\/public\/anime\/(\d+)$/.exec(p);
+    if (m && req.method === 'GET') {
+      const a = db.prepare('SELECT * FROM anime WHERE id=? AND visible=1 AND deleted_at IS NULL').get(m[1]);
+      if (!a) return err(res, 404, 'not found');
+      const episodes = db.prepare(`SELECT e.*, (SELECT COUNT(*) FROM sources s WHERE s.episode_id=e.id AND s.enabled=1) source_count
+        FROM episodes e WHERE e.anime_id=? AND e.state='published' AND (e.scheduled_at IS NULL OR e.scheduled_at<=?) ORDER BY e.number`).all(m[1], now());
+      return send(res, 200, { ...publicAnime(a), episodes });
+    }
+    m = /^\/api\/public\/episodes\/(\d+)\/sources$/.exec(p);
+    if (m && req.method === 'GET') {
+      const ep = db.prepare("SELECT * FROM episodes WHERE id=? AND state='published'").get(m[1]);
+      if (!ep) return err(res, 404, 'not found');
+      const sources = db.prepare('SELECT id,server_name,url,kind,quality,priority,download_allowed FROM sources WHERE episode_id=? AND enabled=1 ORDER BY priority,id').all(m[1]);
+      const subtitles = db.prepare('SELECT id,language,format,url,offset_ms FROM subtitles WHERE episode_id=? AND enabled=1').all(m[1]);
+      return send(res, 200, { episode: ep, sources, subtitles,
+        downloadsEnabled: getSetting('downloads_enabled', '1') === '1' && ep.downloads_enabled === 1 });
+    }
+    if (p === '/api/public/schedule' && req.method === 'GET') {
+      const rows = db.prepare(`SELECT e.*, a.title_ar, a.title_en, a.poster_url FROM episodes e JOIN anime a ON a.id=e.anime_id
+        WHERE e.release_date IS NOT NULL AND a.visible=1 AND a.deleted_at IS NULL ORDER BY e.release_date DESC LIMIT 200`).all();
+      return send(res, 200, { items: rows });
+    }
+    if (p === '/api/public/announcements' && req.method === 'GET') {
+      return send(res, 200, { items: db.prepare("SELECT * FROM announcements WHERE published=1 AND (scheduled_at IS NULL OR scheduled_at<=?) ORDER BY id DESC LIMIT 50").all(now()) });
+    }
+    if (p === '/api/public/events' && req.method === 'POST') {
+      const b = await readJson(req);
+      const types = ['view', 'stream_start', 'stream_fail', 'download', 'download_fail'];
+      if (!types.includes(b.type)) return err(res, 400, 'bad type');
+      let userId = null;
+      const h = req.headers.authorization || '';
+      if (h.startsWith('Bearer ')) { const pl = verifyJwt(h.slice(7)); if (pl && pl.kind === 'user') userId = pl.sub; }
+      db.prepare('INSERT INTO events(type,anime_id,episode_id,user_id,quality,device,created_at) VALUES(?,?,?,?,?,?,?)')
+        .run(b.type, b.animeId || null, b.episodeId || null, userId, b.quality || null, b.device || null, now());
+      if (userId) db.prepare('UPDATE users SET last_seen_at=? WHERE id=?').run(now(), userId);
+      return send(res, 201, { ok: true });
+    }
+    if (p === '/api/public/users/register' && req.method === 'POST') {
+      if (getSetting('registration_enabled', '1') !== '1') return err(res, 403, 'registration disabled');
+      const b = await readJson(req);
+      if (!b.username || !b.email || !b.password || b.password.length < 8) return err(res, 400, 'username, email, password(>=8) required');
+      try {
+        const info = db.prepare('INSERT INTO users(username,email,password_hash,created_at) VALUES(?,?,?,?)')
+          .run(b.username, b.email, hashPassword(b.password), now());
+        return send(res, 201, { token: signJwt({ sub: Number(info.lastInsertRowid), kind: 'user' }, 30 * 86400),
+          user: { id: Number(info.lastInsertRowid), username: b.username, email: b.email } });
+      } catch { return err(res, 409, 'username or email already exists'); }
+    }
+    if (p === '/api/public/users/login' && req.method === 'POST') {
+      const b = await readJson(req);
+      const u = db.prepare('SELECT * FROM users WHERE username=? OR email=?').get(b.login || '', b.login || '');
+      if (!u || !verifyPassword(b.password || '', u.password_hash)) return err(res, 401, 'invalid credentials');
+      if (u.status !== 'active') return err(res, 403, 'account ' + u.status);
+      db.prepare('UPDATE users SET last_seen_at=? WHERE id=?').run(now(), u.id);
+      return send(res, 200, { token: signJwt({ sub: u.id, kind: 'user' }, 30 * 86400),
+        user: { id: u.id, username: u.username, email: u.email } });
+    }
+
+    // ================= ADMIN AUTH =================
+    if (p === '/api/admin/setup-status' && req.method === 'GET') {
+      return send(res, 200, { setupRequired: db.prepare('SELECT COUNT(*) c FROM admins').get().c === 0 });
+    }
+    if (p === '/api/admin/setup' && req.method === 'POST') {
+      if (db.prepare('SELECT COUNT(*) c FROM admins').get().c > 0) return err(res, 409, 'already set up');
+      const b = await readJson(req);
+      if (!b.username || !b.email || !b.password || b.password.length < 10)
+        return err(res, 400, 'username, email, password(>=10) required');
+      const info = db.prepare(`INSERT INTO admins(username,email,password_hash,role,created_at) VALUES(?,?,?,'super_admin',?)`)
+        .run(b.username, b.email, hashPassword(b.password), now());
+      audit({ id: Number(info.lastInsertRowid), username: b.username }, 'admin.setup', b.username, 'ok', ip);
+      return send(res, 201, { ok: true, message: 'super admin created; now login' });
+    }
+    if (p === '/api/admin/login' && req.method === 'POST') {
+      const b = await readJson(req);
+      const key = `${ip}:${b.username || ''}`;
+      if (rateLimited(key)) return err(res, 429, 'too many attempts, try later');
+      const a = db.prepare('SELECT * FROM admins WHERE username=? OR email=?').get(b.username || '', b.username || '');
+      const locked = a && a.locked_until > Date.now();
+      const ok = a && !locked && a.active === 1 && verifyPassword(b.password || '', a.password_hash);
+      db.prepare('INSERT INTO login_history(admin_id,username,ok,ip,created_at) VALUES(?,?,?,?,?)')
+        .run(a ? a.id : null, b.username || null, ok ? 1 : 0, ip, now());
+      if (!ok) {
+        recordAttempt(key);
+        if (a) {
+          const fails = a.failed_logins + 1;
+          db.prepare('UPDATE admins SET failed_logins=?, locked_until=? WHERE id=?')
+            .run(fails, fails >= 5 ? Date.now() + 15 * 60 * 1000 : a.locked_until, a.id);
+        }
+        audit(a, 'admin.login', b.username, 'failed', ip);
+        return err(res, locked ? 423 : 401, locked ? 'account temporarily locked' : 'invalid credentials');
+      }
+      db.prepare('UPDATE admins SET failed_logins=0, locked_until=0, last_login_at=? WHERE id=?').run(now(), a.id);
+      audit(a, 'admin.login', a.username, 'ok', ip);
+      return send(res, 200, { token: signJwt({ sub: a.id, kind: 'admin', role: a.role, tv: a.token_version }, 12 * 3600),
+        admin: { id: a.id, username: a.username, email: a.email, role: a.role, mustChangePassword: a.must_change_password === 1 } });
+    }
+
+    // ================= ADMIN API =================
+    if (p.startsWith('/api/admin/')) {
+      if (await automation.handleAdmin(req, res, p, q)) return;
+      if (p === '/api/admin/me' && req.method === 'GET') {
+        const a = requirePerm(req, res, 'dashboard'); if (!a) return;
+        return send(res, 200, { id: a.id, username: a.username, email: a.email, role: a.role,
+          permissions: PERMS[a.role], mustChangePassword: a.must_change_password === 1, lastLoginAt: a.last_login_at });
+      }
+      if (p === '/api/admin/change-password' && req.method === 'POST') {
+        const a = requirePerm(req, res, 'dashboard'); if (!a) return;
+        const b = await readJson(req);
+        if (!verifyPassword(b.currentPassword || '', a.password_hash)) return err(res, 401, 'current password wrong');
+        if (!b.newPassword || b.newPassword.length < 10) return err(res, 400, 'new password >= 10 chars');
+        db.prepare('UPDATE admins SET password_hash=?, must_change_password=0, token_version=token_version+1 WHERE id=?')
+          .run(hashPassword(b.newPassword), a.id);
+        audit(a, 'admin.change_password', a.username, 'ok', ip);
+        return send(res, 200, { ok: true, message: 'password changed; login again' });
+      }
+      if (p === '/api/admin/logout-all' && req.method === 'POST') {
+        const a = requirePerm(req, res, 'dashboard'); if (!a) return;
+        db.prepare('UPDATE admins SET token_version=token_version+1 WHERE id=?').run(a.id);
+        audit(a, 'admin.logout_all', a.username, 'ok', ip);
+        return send(res, 200, { ok: true });
+      }
+      if (p === '/api/admin/dashboard' && req.method === 'GET') {
+        const a = requirePerm(req, res, 'dashboard'); if (!a) return;
+        return send(res, 200, dashboardData());
+      }
+      if (p === '/api/admin/monitoring' && req.method === 'GET') {
+        const a = requirePerm(req, res, 'monitoring'); if (!a) return;
+        let uploadBytes = 0, uploadFiles = 0;
+        for (const f of fs.readdirSync(UPLOAD_DIR)) { uploadFiles++; uploadBytes += fs.statSync(path.join(UPLOAD_DIR, f)).size; }
+        return send(res, 200, { uptimeSec: Math.floor((Date.now() - stats.startedAt) / 1000), requests: stats.requests,
+          errors: stats.errors, dbBytes: fs.existsSync(path.join(DATA_DIR, 'nirav.db')) ? fs.statSync(path.join(DATA_DIR, 'nirav.db')).size : 0,
+          uploadFiles, uploadBytes, nodeVersion: process.version,
+          recentFailedLogins: db.prepare('SELECT username,ip,created_at FROM login_history WHERE ok=0 ORDER BY id DESC LIMIT 20').all() });
+      }
+      if (p === '/api/admin/analytics' && req.method === 'GET') {
+        const a = requirePerm(req, res, 'analytics'); if (!a) return;
+        const from = q.from || new Date(Date.now() - 30 * 864e5).toISOString();
+        const to = q.to || now();
+        const data = {
+          from, to,
+          byType: db.prepare('SELECT type, COUNT(*) c FROM events WHERE created_at BETWEEN ? AND ? GROUP BY type').all(from, to),
+          daily: db.prepare(`SELECT substr(created_at,1,10) day, type, COUNT(*) c FROM events
+            WHERE created_at BETWEEN ? AND ? GROUP BY day,type ORDER BY day`).all(from, to),
+          topAnime: db.prepare(`SELECT a.id,a.title_ar,a.title_en,COUNT(e.id) views FROM events e JOIN anime a ON a.id=e.anime_id
+            WHERE e.created_at BETWEEN ? AND ? GROUP BY a.id ORDER BY views DESC LIMIT 20`).all(from, to),
+          topGenres: db.prepare(`SELECT a.genres, COUNT(e.id) views FROM events e JOIN anime a ON a.id=e.anime_id
+            WHERE e.created_at BETWEEN ? AND ? GROUP BY a.id`).all(from, to),
+          quality: db.prepare('SELECT quality, COUNT(*) c FROM events WHERE quality IS NOT NULL AND created_at BETWEEN ? AND ? GROUP BY quality').all(from, to),
+          devices: db.prepare('SELECT device, COUNT(*) c FROM events WHERE device IS NOT NULL AND created_at BETWEEN ? AND ? GROUP BY device').all(from, to),
+          userGrowth: db.prepare(`SELECT substr(created_at,1,10) day, COUNT(*) c FROM users
+            WHERE created_at BETWEEN ? AND ? GROUP BY day ORDER BY day`).all(from, to),
+        };
+        if (q.format === 'csv') {
+          const lines = ['day,type,count', ...data.daily.map((r) => `${r.day},${r.type},${r.c}`)];
+          res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+          return res.end(lines.join('\n'));
+        }
+        return send(res, 200, data);
+      }
+      if (p === '/api/admin/audit' && req.method === 'GET') {
+        const a = requirePerm(req, res, 'audit'); if (!a) return;
+        const where = []; const args = [];
+        if (q.action) { where.push('action LIKE ?'); args.push(`%${q.action}%`); }
+        if (q.admin) { where.push('admin_name LIKE ?'); args.push(`%${q.admin}%`); }
+        const rows = db.prepare(`SELECT * FROM audit_log ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+          ORDER BY id DESC LIMIT ? OFFSET ?`).all(...args, Math.min(parseInt(q.limit || '100', 10) || 100, 500), parseInt(q.offset || '0', 10) || 0);
+        return send(res, 200, { items: rows });
+      }
+      if (p === '/api/admin/settings' && req.method === 'GET') {
+        const a = requirePerm(req, res, 'settings'); if (!a) return;
+        const rows = db.prepare("SELECT key,value FROM settings WHERE key NOT LIKE '\\_%' ESCAPE '\\'").all();
+        return send(res, 200, { settings: Object.fromEntries(rows.map((r) => [r.key, r.value])) });
+      }
+      if (p === '/api/admin/settings' && req.method === 'PUT') {
+        const a = requirePerm(req, res, 'settings'); if (!a) return;
+        const b = await readJson(req);
+        const allowed = ['app_name', 'maintenance_mode', 'downloads_enabled', 'registration_enabled',
+          'default_quality', 'download_qualities', 'max_concurrent_downloads', 'announcement_banner'];
+        for (const k of allowed) if (b[k] !== undefined)
+          db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(b[k]));
+        audit(a, 'settings.update', Object.keys(b).join(','), 'ok', ip);
+        return send(res, 200, { ok: true });
+      }
+      if (p === '/api/admin/upload' && req.method === 'POST') {
+        const a = requirePerm(req, res, 'upload'); if (!a) return;
+        const filename = path.basename(q.filename || 'file.bin').replace(/[^\w.\- ]/g, '_');
+        const stored = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}-${filename}`;
+        const limit = parseInt(process.env.MAX_UPLOAD_MB || '500', 10) * 1024 * 1024;
+        const buf = await readBody(req, limit);
+        fs.writeFileSync(path.join(UPLOAD_DIR, stored), buf);
+        audit(a, 'upload', stored, 'ok', ip);
+        const base = PUBLIC_BASE_URL || `http://${req.headers.host}`;
+        return send(res, 201, { ok: true, file: stored, bytes: buf.length, url: `${base}/media/${encodeURIComponent(stored)}` });
+      }
+      // staff management (super admin only for create/role changes)
+      if (p === '/api/admin/staff' && req.method === 'GET') {
+        const a = requirePerm(req, res, 'dashboard'); if (!a) return;
+        if (a.role !== 'super_admin' && a.role !== 'admin') return err(res, 403, 'forbidden');
+        return send(res, 200, { items: db.prepare('SELECT id,username,email,role,active,last_login_at,created_at FROM admins ORDER BY id').all(), roles: ROLES });
+      }
+      if (p === '/api/admin/staff' && req.method === 'POST') {
+        const a = requirePerm(req, res, 'dashboard'); if (!a) return;
+        if (a.role !== 'super_admin') return err(res, 403, 'super admin only');
+        const b = await readJson(req);
+        if (!b.username || !b.email || !b.password || b.password.length < 10 || !ROLES.includes(b.role))
+          return err(res, 400, 'username, email, password(>=10), valid role required');
+        try {
+          const info = db.prepare('INSERT INTO admins(username,email,password_hash,role,must_change_password,created_at) VALUES(?,?,?,?,1,?)')
+            .run(b.username, b.email, hashPassword(b.password), b.role, now());
+          audit(a, 'staff.create', b.username, 'ok', ip);
+          return send(res, 201, { id: Number(info.lastInsertRowid), username: b.username, role: b.role });
+        } catch { return err(res, 409, 'username or email exists'); }
+      }
+      m = /^\/api\/admin\/staff\/(\d+)$/.exec(p);
+      if (m && (req.method === 'PUT' || req.method === 'DELETE')) {
+        const a = requirePerm(req, res, 'dashboard'); if (!a) return;
+        if (a.role !== 'super_admin') return err(res, 403, 'super admin only');
+        const target = db.prepare('SELECT * FROM admins WHERE id=?').get(m[1]);
+        if (!target) return err(res, 404, 'not found');
+        if (target.role === 'super_admin' && db.prepare("SELECT COUNT(*) c FROM admins WHERE role='super_admin' AND active=1").get().c <= 1)
+          return err(res, 400, 'cannot remove/disable the last super admin');
+        if (req.method === 'DELETE') {
+          db.prepare('UPDATE admins SET active=0, token_version=token_version+1 WHERE id=?').run(m[1]);
+          audit(a, 'staff.disable', target.username, 'ok', ip);
+          return send(res, 200, { ok: true });
+        }
+        const b = await readJson(req);
+        if (b.role && ROLES.includes(b.role)) db.prepare('UPDATE admins SET role=? WHERE id=?').run(b.role, m[1]);
+        if (b.active !== undefined) db.prepare('UPDATE admins SET active=?, token_version=token_version+1 WHERE id=?').run(b.active ? 1 : 0, m[1]);
+        audit(a, 'staff.update', target.username, 'ok', ip);
+        return send(res, 200, { ok: true });
+      }
+      // users management
+      if (p === '/api/admin/users' && req.method === 'GET') {
+        const a = requirePerm(req, res, 'users'); if (!a) return;
+        const where = []; const args = [];
+        if (q.search) { where.push('(username LIKE ? OR email LIKE ?)'); args.push(`%${q.search}%`, `%${q.search}%`); }
+        if (q.status) { where.push('status=?'); args.push(q.status); }
+        const rows = db.prepare(`SELECT id,username,email,status,created_at,last_seen_at FROM users
+          ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT 200`).all(...args);
+        return send(res, 200, { items: rows });
+      }
+      m = /^\/api\/admin\/users\/(\d+)$/.exec(p);
+      if (m && (req.method === 'PUT' || req.method === 'DELETE')) {
+        const a = requirePerm(req, res, 'users'); if (!a) return;
+        if (req.method === 'DELETE') {
+          const info = db.prepare('DELETE FROM users WHERE id=?').run(m[1]);
+          if (!info.changes) return err(res, 404, 'not found');
+          audit(a, 'users.delete', m[1], 'ok', ip);
+          return send(res, 200, { ok: true });
+        }
+        const b = await readJson(req);
+        if (['active', 'suspended', 'banned'].includes(b.status)) {
+          db.prepare('UPDATE users SET status=? WHERE id=?').run(b.status, m[1]);
+          audit(a, 'users.status', `${m[1]}:${b.status}`, 'ok', ip);
+        }
+        return send(res, 200, { ok: true });
+      }
+      // bulk episode create
+      if (p === '/api/admin/episodes/bulk' && req.method === 'POST') {
+        const a = requirePerm(req, res, 'episodes'); if (!a) return;
+        const b = await readJson(req);
+        if (!b.anime_id || !b.from || !b.to || b.to < b.from || b.to - b.from > 500) return err(res, 400, 'anime_id, from, to required (max 500)');
+        const ins = db.prepare(`INSERT INTO episodes(anime_id,number,title,state,created_at,updated_at) VALUES(?,?,?,?,?,?)`);
+        let created = 0;
+        for (let n = b.from; n <= b.to; n++) {
+          const exists = db.prepare('SELECT id FROM episodes WHERE anime_id=? AND number=?').get(b.anime_id, n);
+          if (!exists) { ins.run(b.anime_id, n, b.titlePrefix ? `${b.titlePrefix} ${n}` : null, b.state || 'published', now(), now()); created++; }
+        }
+        audit(a, 'episodes.bulk', `anime:${b.anime_id} ${b.from}-${b.to}`, 'ok', ip);
+        return send(res, 201, { ok: true, created });
+      }
+      // anime restore + export/import
+      m = /^\/api\/admin\/anime\/(\d+)\/restore$/.exec(p);
+      if (m && req.method === 'POST') {
+        const a = requirePerm(req, res, 'anime'); if (!a) return;
+        db.prepare('UPDATE anime SET deleted_at=NULL WHERE id=?').run(m[1]);
+        audit(a, 'anime.restore', m[1], 'ok', ip);
+        return send(res, 200, { ok: true });
+      }
+      if (p === '/api/admin/anime-export' && req.method === 'GET') {
+        const a = requirePerm(req, res, 'anime'); if (!a) return;
+        return send(res, 200, { items: db.prepare('SELECT * FROM anime WHERE deleted_at IS NULL').all().map(publicAnime) });
+      }
+      if (p === '/api/admin/anime-import' && req.method === 'POST') {
+        const a = requirePerm(req, res, 'anime'); if (!a) return;
+        const b = await readJson(req);
+        if (!Array.isArray(b.items)) return err(res, 400, 'items[] required');
+        let created = 0;
+        for (const it of b.items.slice(0, 1000)) {
+          db.prepare(`INSERT INTO anime(title_ar,title_en,title_jp,synopsis,year,season,type,genres,studio,rating,episode_count,status,poster_url,banner_url,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(it.title_ar || null, it.title_en || null, it.title_jp || null, it.synopsis || null,
+            it.year || null, it.season || null, it.type || 'TV', JSON.stringify(it.genres || []), it.studio || null,
+            it.rating || null, it.episode_count || null, it.status || 'ongoing', it.poster_url || null, it.banner_url || null, now(), now());
+          created++;
+        }
+        audit(a, 'anime.import', String(created), 'ok', ip);
+        return send(res, 201, { ok: true, created });
+      }
+      // source availability test (real HEAD/GET-range check of the owner's URL)
+      m = /^\/api\/admin\/sources\/(\d+)\/test$/.exec(p);
+      if (m && req.method === 'POST') {
+        const a = requirePerm(req, res, 'sources'); if (!a) return;
+        const s = db.prepare('SELECT * FROM sources WHERE id=?').get(m[1]);
+        if (!s) return err(res, 404, 'not found');
+        const started = Date.now(); let ok = false, status = 0, message = '';
+        try {
+          const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 10000);
+          const r = await fetch(s.url, { method: 'GET', headers: { Range: 'bytes=0-1023' }, signal: ctrl.signal, redirect: 'follow' });
+          clearTimeout(timer); status = r.status; ok = r.status >= 200 && r.status < 400;
+          if (r.body) { try { await r.body.cancel(); } catch {} }
+        } catch (e) { message = String(e.message || e).slice(0, 200); }
+        const ms = Date.now() - started;
+        db.prepare('UPDATE sources SET last_test_at=?, last_test_ok=?, last_test_ms=?, fail_count=fail_count+? WHERE id=?')
+          .run(now(), ok ? 1 : 0, ms, ok ? 0 : 1, m[1]);
+        audit(a, 'sources.test', m[1], ok ? 'ok' : 'failed', ip);
+        return send(res, 200, { ok, status, ms, message });
+      }
+
+      // generic CRUD routes
+      const routes = [
+        ['anime', animeCrud, 'anime'], ['episodes', episodeCrud, 'episodes'], ['sources', sourceCrud, 'sources'],
+        ['subtitles', subtitleCrud, 'subtitles'], ['announcements', announcementCrud, 'announcements'],
+        ['homepage-sections', sectionCrud, 'homepage'],
+      ];
+      for (const [name, handler, perm] of routes) {
+        if (p === `/api/admin/${name}`) {
+          const a = requirePerm(req, res, perm); if (!a) return;
+          if (req.method === 'GET') return handler.list(req, res, q);
+          if (req.method === 'POST') return handler.create(req, res, await readJson(req), a);
+        }
+        const mm = new RegExp(`^/api/admin/${name}/(\\d+)$`).exec(p);
+        if (mm) {
+          const a = requirePerm(req, res, perm); if (!a) return;
+          if (req.method === 'GET') return handler.get(req, res, mm[1]);
+          if (req.method === 'PUT') return handler.update(req, res, mm[1], await readJson(req), a);
+          if (req.method === 'DELETE') return handler.remove(req, res, mm[1], a);
+        }
+      }
+      return err(res, 404, 'unknown admin route');
+    }
+
+    return err(res, 404, 'not found');
+  } catch (e) {
+    stats.errors++;
+    console.error('error', req.method, p, e.message);
+    if (!res.headersSent) send(res, 500, { error: 'internal error' });
+  }
+});
+
+if (require.main === module) {
+  server.listen(PORT, () => {
+    console.log(`NIRAV Anime server listening on :${PORT} (data: ${DATA_DIR})`);
+    automation.startScheduler();
+  });
+}
+module.exports = { server, db, automation };

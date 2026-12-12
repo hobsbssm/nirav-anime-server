@@ -1,0 +1,84 @@
+# NIRAV Anime Server — سيرفر نيراف أنمي
+
+Backend for the NIRAV Anime platform: manages the **owner's library** and the
+sources he has rights to, and serves the viewer app. Zero npm dependencies
+(Node ≥ 22 built-ins: `node:http`, `node:sqlite`, `node:crypto`).
+
+## Run locally
+```bash
+cd server
+node src/server.js          # listens on PORT (default 3000)
+node test/smoke.js          # API smoke tests
+node test/automation.js     # automation tests
+```
+
+## First-run setup (owner)
+1. Deploy/start the server.
+2. Open the **admin app**, enter the server URL, tap «إعداد أول مرة».
+3. Create the super-admin account (username + email + a strong password ≥ 10
+   chars). The password is stored PBKDF2-hashed; nothing is hardcoded.
+   Setup is permanently disabled after the first admin exists.
+
+## Deploy on Render (free tier, like the Chain Escape service)
+1. Push this `server/` folder to a GitHub repo.
+2. Render → New → Web Service → connect repo.
+   - Build command: *(leave empty — no dependencies)*
+   - Start command: `node src/server.js`
+   - Instance: Free.
+3. Environment variables (Render → Environment):
+   | Var | Purpose |
+   |---|---|
+   | `PUBLIC_BASE_URL` | Public URL of the service, e.g. `https://nirav-server.onrender.com` (used in uploaded-file links) |
+   | `JWT_SECRET` | Optional; if unset, generated once and stored in DB |
+   | `DATA_DIR` | DB + uploads location. **Free tier disk is ephemeral** — data resets on redeploy/restart. For permanence attach a Render Disk (paid) or move to Postgres + object storage. |
+   | `MAX_UPLOAD_MB` | Upload size cap (default 500) |
+   | `GOOGLE_DRIVE_API_KEY` | For Drive-folder ingest (see Automation) |
+   | `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | For S3/R2 bucket ingest |
+   | `INGEST_WEBHOOK_SECRET` | Secret for the ingest webhook |
+
+### Honest free-tier limits
+- Free web services sleep after ~15 min idle (first request 30–60 s).
+- **Free tiers cannot host a large video library.** Episodes should live in
+  object storage (Cloudflare R2 free tier = 10 GB, no egress fees; or S3/B2)
+  and be registered as sources / ingested from the bucket. The server itself
+  only stores metadata (SQLite, tiny) and optionally small uploads.
+
+## Automation — episodes appear by themselves
+The owner uploads episode files **once** to his own cloud folder; everything
+else is automatic:
+
+1. **AniList airing sync** (hourly by default): for catalog anime with an
+   `anilist_id`, detects newly-aired episodes, creates «pending source»
+   entries, pre-creates the next episode as scheduled, and notifies the admin:
+   «حلقة جديدة صدرت — بانتظار المصدر».
+2. **Owner ingest pipeline**: add an ingest source in the admin app
+   (الأتمتة screen):
+   - **Google Drive folder** — set `GOOGLE_DRIVE_API_KEY` env (Drive API key),
+     share the folder "anyone with the link", paste the folder ID.
+   - **S3 / Cloudflare R2 bucket** — set `S3_ACCESS_KEY_ID` /
+     `S3_SECRET_ACCESS_KEY` env; configure endpoint, bucket, prefix, and the
+     public base URL files are served from.
+   - **RSS feed** of the owner's own uploads.
+   - **Webhook** — POST `{files:[{name,url}]}` to `/api/ingest/webhook` with
+     header `x-nirav-secret: <INGEST_WEBHOOK_SECRET>`.
+   - **Local inbox** — drop files into `data/uploads/inbox/`.
+   Files are matched by name (`Title - 05`, `Title S01E05`, `Title الحلقة 5`,
+   optional `720p`/`1080p` quality tag) to catalog anime, and episode + source
+   records are created automatically. **Auto-publish** is toggleable
+   (publish immediately vs review-first queue).
+3. **Scheduled auto-publish**: episodes with a release time publish themselves
+   when due (if a source is attached).
+4. **Viewer side**: followed anime carry an `auto_download` flag; the viewer
+   polls `/api/public/new-episodes` and downloads new episodes automatically.
+
+## Security
+- PBKDF2-HMAC-SHA256 (210k iterations) password hashing; JWT sessions (12 h
+  admin / 30 d viewer), token-version revocation (logout-all, password change).
+- Login rate limiting + account lockout (5 fails → 15 min), login history.
+- RBAC: super_admin, admin, anime_manager, episode_manager, streaming_manager,
+  moderator, analytics_viewer. Last super admin cannot be removed/disabled.
+- Full audit log; secrets only via env; never logged, never in the client.
+- Staff accounts are created with a temporary password and forced to change it.
+
+## API
+See `../docs/API.md` — public viewer contract + admin API.

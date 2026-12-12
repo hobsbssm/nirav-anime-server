@@ -1,0 +1,29 @@
+# Render Blueprint — NIRAV Anime backend (free tier)
+# Deploy: Render Dashboard -> New -> Blueprint -> select this repo,
+# or New -> Web Service -> connect repo (build: empty, start below).
+services:
+  - type: web
+    name: nirav-anime-server
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node src/server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: PUBLIC_BASE_URL
+        sync: false # set to https://nirav-anime-server.onrender.com after first deploy
+      - key: JWT_SECRET
+        generateValue: true
+      - key: MAX_UPLOAD_MB
+        value: "500"
+      # Optional automation ingest (set later when owner configures):
+      - key: GOOGLE_DRIVE_API_KEY
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: INGEST_WEBHOOK_SECRET
+        sync: false
