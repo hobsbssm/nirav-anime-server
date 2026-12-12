@@ -39,8 +39,29 @@ td input,td select{padding:6px 8px;font-size:13px}
 .badge{display:inline-block;padding:2px 10px;border-radius:20px;font-size:12px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
 .badge.ok{color:var(--ok);border-color:var(--ok)}.badge.warn{color:var(--warn);border-color:var(--warn)}
 .badge.bad{color:var(--bad);border-color:var(--bad)}.badge.run{color:#fff;border-color:var(--red);background:var(--red)}
-.bar{height:7px;background:#26262E;border-radius:6px;overflow:hidden;min-width:90px}
-.bar i{display:block;height:100%;width:0;background:var(--red);transition:width .2s}
+.bar{height:18px;background:#26262E;border:1px solid #3A3A46;border-radius:9px;overflow:hidden;min-width:190px}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#F43F5E,var(--red));transition:width .18s}
+.bar.done i{background:var(--ok)}.bar.error i{background:var(--bad)}.bar.review i{background:var(--warn)}
+.progressCell{min-width:215px}.progressTop{display:flex;align-items:center;gap:10px}
+.progressPct{font-size:21px;font-weight:900;min-width:58px;color:#fff}
+.progressMeta{font-size:12.5px;color:var(--muted);line-height:1.7;margin-top:4px;white-space:nowrap}
+tr.state-running{background:rgba(225,29,72,.10)}tr.state-done{background:rgba(34,197,94,.10)}
+tr.state-error{background:rgba(239,68,68,.12)}tr.state-review{background:rgba(245,158,11,.08)}
+.badge{font-size:13px;font-weight:800;padding:4px 12px}.badge.ready{color:#93C5FD;border-color:#3B82F6}
+#uploadSummary{position:sticky;top:8px;z-index:60;background:rgba(20,20,25,.97);border:2px solid var(--red);
+ border-radius:16px;padding:14px 18px;margin:16px 0;box-shadow:0 12px 34px rgba(0,0,0,.55)}
+#uploadSummary.done{border-color:var(--ok)}#uploadSummary.error{border-color:var(--bad)}
+#uploadSummary .sumTop{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+#uploadSummary .sumTitle{font-size:20px;font-weight:900}
+#uploadSummary .sumPct{font-size:30px;font-weight:900;color:var(--red);margin-inline-start:auto}
+#uploadSummary.done .sumPct{color:var(--ok)}#uploadSummary.error .sumPct{color:var(--bad)}
+#uploadSummary .bar{height:22px;margin-top:10px}
+#uploadSummary .sumMeta{color:var(--muted);font-size:14px;line-height:1.9;margin-top:6px}
+#uploadBanner{position:fixed;inset-inline:16px;bottom:18px;z-index:100;max-width:760px;margin:auto;
+ background:#052E16;border:2px solid var(--ok);color:#fff;border-radius:16px;padding:16px 20px;
+ font-size:19px;font-weight:900;text-align:center;box-shadow:0 16px 44px rgba(0,0,0,.65)}
+#uploadBanner.error{background:#450A0A;border-color:var(--bad)}
+#uploadBanner .check{font-size:34px;vertical-align:middle;margin-inline-end:8px}
 .fname{max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:left}
 .err{color:var(--bad);font-size:13px;margin-top:8px;min-height:18px}
 .okmsg{color:var(--ok);font-size:13px;margin-top:8px}
@@ -51,6 +72,8 @@ details.card summary{cursor:pointer;font-size:17px;font-weight:700}
 #loginView .logo{display:block;width:150px;height:150px;object-fit:cover;border-radius:24px;margin:0 auto 8px}
 h2{margin:4px 0 14px;font-size:19px}
 .catitem{display:flex;justify-content:space-between;padding:9px 4px;border-bottom:1px solid var(--line);font-size:14px}
+.catPoster{width:46px;height:64px;object-fit:cover;border-radius:8px;background:#26262E;flex:none}
+.catBanner{width:110px;height:44px;object-fit:cover;border-radius:8px;background:#26262E;flex:none}
 .batch{border:1.5px solid var(--line);border-radius:16px;padding:18px;margin-top:18px;background:var(--card2)}
 .batch.alert{border-color:var(--red);background:#221016;box-shadow:0 0 0 3px rgba(225,29,72,.18)}
 .batch h2{margin:0 0 4px;font-size:20px}
@@ -98,6 +121,15 @@ td input[type=checkbox],th input[type=checkbox]{width:auto;accent-color:var(--re
   </header>
 
   <div class="stats" id="stats"></div>
+
+  <div id="uploadSummary" class="hidden" role="status" aria-live="polite">
+    <div class="sumTop"><span class="sumTitle" id="sumTitle">حالة الرفع</span>
+      <span class="badge run" id="sumState">جارٍ الرفع</span>
+      <span class="sumPct" id="sumPct">0%</span></div>
+    <div class="bar" id="sumBar"><i id="sumFill"></i></div>
+    <div class="sumMeta" id="sumMeta"></div>
+  </div>
+  <div id="uploadBanner" class="hidden" role="alert"></div>
 
   <div class="card">
     <div class="notice">⚠️ <b>تنبيه الحقوق:</b> لا ترفع إلا المحتوى المرخّص لك أو الذي تملك حقوق توزيعه. رفع محتوى محمي بحقوق النشر دون ترخيص يعرّض حسابك والموقع للإغلاق والمطالبات القانونية.</div>
@@ -231,7 +263,7 @@ const $ = (id) => document.getElementById(id);
 let token = localStorage.getItem('nirav_admin_token') || '';
 let catalog = [];
 const queue = []; // {id,file,title,season,episode,quality,kind,status,progress,msg,animeId}
-let qSeq = 0, uploading = false;
+let qSeq = 0, uploading = false, activeUploads = 0, bannerTimer = null;
 
 /* ---------- filename parsing (mirrors server automation patterns) ---------- */
 function parseFileName(name) {
@@ -277,15 +309,92 @@ function uploadFile(file, onProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/admin/upload?filename=' + encodeURIComponent(file.name));
     xhr.setRequestHeader('Authorization', 'Bearer ' + token);
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(Math.round(e.loaded / e.total * 100)); };
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(e.loaded, e.total);
+      else onProgress(e.loaded, file.size || 0);
+    };
+    xhr.upload.onload = () => onProgress(file.size, file.size, true);
     xhr.onload = () => {
       let data = {}; try { data = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+      else if (xhr.status === 401) { logout(); reject(new Error('انتهت الجلسة — سجّل دخولك من جديد ثم أعد المحاولة')); }
+      else if (xhr.status === 413) reject(new Error('الملف أكبر من حد الرفع في السيرفر'));
       else reject(new Error(data.error || ('فشل الرفع HTTP ' + xhr.status)));
     };
     xhr.onerror = () => reject(new Error('انقطع الاتصال أثناء الرفع'));
     xhr.send(file);
   });
+}
+
+/* ---------- unmistakable upload progress ---------- */
+const fmtMB = (bytes) => ((Number(bytes) || 0) / 1048576).toFixed(1) + ' MB';
+const fmtSpeed = (bps) => !bps || bps < 1024 ? '—' :
+  bps < 1048576 ? Math.round(bps / 1024) + ' KB/ث' : (bps / 1048576).toFixed(1) + ' MB/ث';
+function itemBytes(it) {
+  if (it.status === 'done') return it.file.size || 0;
+  return Math.min(it.loadedBytes || 0, it.file.size || it.loadedBytes || 0);
+}
+function queueTotals() {
+  const total = queue.reduce((a, it) => a + (it.file.size || 0), 0);
+  const loaded = queue.reduce((a, it) => a + itemBytes(it), 0);
+  return { total, loaded, pct: total ? Math.min(100, Math.round(loaded / total * 100)) : 0,
+    done: queue.filter((x) => x.status === 'done').length,
+    running: queue.filter((x) => x.status === 'running').length,
+    failed: queue.filter((x) => x.status === 'error').length,
+    review: queue.filter((x) => x.status === 'review').length };
+}
+function renderUploadSummary() {
+  const box = $('uploadSummary');
+  if (!queue.length) { box.classList.add('hidden'); return; }
+  const t = queueTotals();
+  const current = queue.find((x) => x.status === 'running');
+  box.classList.remove('hidden');
+  box.classList.toggle('done', t.done === queue.length);
+  box.classList.toggle('error', !current && t.failed > 0);
+  $('sumFill').style.width = t.pct + '%';
+  $('sumBar').className = 'bar' + (t.done === queue.length ? ' done' : t.failed && !current ? ' error' : '');
+  $('sumPct').textContent = t.pct + '%';
+  const state = $('sumState');
+  if (current) { state.className = 'badge run'; state.textContent = '⬆️ جارٍ الرفع الآن'; }
+  else if (t.done === queue.length) { state.className = 'badge ok'; state.textContent = '✓ اكتمل الكل'; }
+  else if (t.failed) { state.className = 'badge bad'; state.textContent = '⚠️ فيه فشل — أعد المحاولة'; }
+  else if (t.review) { state.className = 'badge warn'; state.textContent = 'تحتاج مراجعة'; }
+  else { state.className = 'badge ready'; state.textContent = 'جاهز للرفع'; }
+  $('sumTitle').textContent = current
+    ? 'جارٍ رفع: ' + current.file.name
+    : t.done === queue.length ? 'اكتمل الرفع ✓ نُشرت الحلقات'
+    : 'حالة الرفع';
+  $('sumMeta').textContent =
+    `${fmtMB(t.loaded)} من ${fmtMB(t.total)} · اكتمل ${t.done} من ${queue.length} ملف` +
+    (current ? ` · سرعة الملف الحالي ${fmtSpeed(current.speedBps)}` : '') +
+    (t.failed ? ` · فشل ${t.failed}` : '') +
+    (t.review ? ` · يحتاج مراجعة ${t.review}` : '');
+}
+function showUploadBanner(text, isError) {
+  const b = $('uploadBanner');
+  b.className = isError ? 'error' : '';
+  b.innerHTML = `<span class="check">${isError ? '⚠️' : '✓'}</span>${escapeHtml(text)}`;
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(() => b.classList.add('hidden'), 9000);
+}
+window.addEventListener('beforeunload', (e) => {
+  if (uploading || activeUploads > 0 || queue.some((x) => x.status === 'running')) {
+    e.preventDefault();
+    e.returnValue = 'الرفع جارٍ الآن — إغلاق الصفحة سيوقفه. متأكد؟';
+    return e.returnValue;
+  }
+});
+function updateProgressUI(it) {
+  const pctEl = document.querySelector(`[data-progress-pct="${it.id}"]`);
+  const fillEl = document.querySelector(`[data-progress-fill="${it.id}"]`);
+  const metaEl = document.querySelector(`[data-progress-meta="${it.id}"]`);
+  const msgEl = document.querySelector(`[data-item-msg="${it.id}"]`);
+  if (pctEl) pctEl.textContent = it.progress + '%';
+  if (fillEl) fillEl.style.width = it.progress + '%';
+  if (metaEl) metaEl.textContent =
+    `${fmtMB(it.loadedBytes)} من ${fmtMB(it.file.size)} · ${fmtSpeed(it.speedBps)}`;
+  if (msgEl && it.msg) msgEl.textContent = it.msg;
+  renderUploadSummary();
 }
 
 /* ---------- auth ---------- */
@@ -348,7 +457,10 @@ function renderCatalog(filter) {
   const rows = catalog.filter((a) => !n || normalize(a.title_ar || '').includes(n) || normalize(a.title_en || '').includes(n));
   $('catList').innerHTML = rows.length ? rows.map((a) => {
     const adult = !!(a.isAdult ?? a.is_adult);
+    const poster = a.poster_url || a.posterUrl, banner = a.banner_url || a.bannerUrl;
     return `<div class="catitem" style="gap:10px;flex-wrap:wrap">
+     ${poster ? `<img class="catPoster" src="${escapeHtml(poster)}" alt="ملصق" loading="lazy">` : '<span class="catPoster"></span>'}
+     ${banner ? `<img class="catBanner" src="${escapeHtml(banner)}" alt="غلاف" loading="lazy">` : ''}
      <span>${escapeHtml(a.title_ar || a.title_en || ('#' + a.id))}
        ${adult ? '<span class="badge bad">محتوى حساس</span>' : ''}</span>
      <span style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
@@ -356,6 +468,9 @@ function renderCatalog(filter) {
        <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--text);cursor:pointer;font-size:13px">
          <input type="checkbox" data-adult="${a.id}" ${adult ? 'checked' : ''}
            style="width:auto;accent-color:var(--red)"> فيه محتوى حساس</label>
+       <button class="btn ghost small" data-img="poster" data-id="${a.id}">🖼 رفع ملصق</button>
+       <button class="btn ghost small" data-img="banner" data-id="${a.id}">🖼 رفع غلاف</button>
+       <button class="btn small" data-fetchimg="${a.id}">✨ جلب الصور تلقائيًا</button>
        <button class="btn ghost small" data-skip="${a.id}">مقاطع التخطي</button>
      </span></div>`;
   }).join('')
@@ -373,9 +488,47 @@ $('catList').addEventListener('change', async (e) => {
     renderCatalog($('catSearch').value);
   } catch (err) { e.target.checked = !e.target.checked; alert('تعذّر الحفظ: ' + err.message); }
 });
-$('catList').addEventListener('click', (e) => {
-  const id = e.target.dataset && e.target.dataset.skip;
-  if (id) openSkipEditor(Number(id));
+$('catList').addEventListener('click', async (e) => {
+  const d = e.target.dataset || {};
+  if (d.skip) { openSkipEditor(Number(d.skip)); return; }
+  if (d.fetchimg) {
+    e.target.disabled = true; e.target.textContent = 'جارٍ جلب الصور…';
+    try {
+      const r = await api('POST', `/api/admin/anime/${d.fetchimg}/fetch-images`, {});
+      const i = catalog.findIndex((a) => a.id === Number(d.fetchimg));
+      if (i >= 0 && r.anime) catalog[i] = { ...catalog[i], ...r.anime };
+      renderCatalog($('catSearch').value);
+      showUploadBanner('جُلبت الصور الحقيقية من AniList ✓');
+    } catch (err) {
+      e.target.disabled = false; e.target.textContent = '✨ جلب الصور تلقائيًا';
+      showUploadBanner(err.message, true);
+    }
+    return;
+  }
+  if (d.img) {
+    const kind = d.img, animeId = Number(d.id);
+    const input = document.createElement('input');
+    input.type = 'file'; input.accept = 'image/*';
+    input.onchange = async () => {
+      const file = input.files[0];
+      if (!file) return;
+      e.target.disabled = true; e.target.textContent = 'جارٍ رفع الصورة…';
+      try {
+        const up = await uploadFile(file, () => {});
+        const field = kind === 'poster' ? 'poster_url' : 'banner_url';
+        const updated = await api('PUT', `/api/admin/anime/${animeId}`, { [field]: up.url });
+        const i = catalog.findIndex((a) => a.id === animeId);
+        if (i >= 0) catalog[i] = { ...catalog[i], ...updated, [field]: up.url };
+        renderCatalog($('catSearch').value);
+        showUploadBanner(kind === 'poster' ? 'رُفع الملصق ✓' : 'رُفع الغلاف ✓');
+      } catch (err) {
+        e.target.disabled = false;
+        e.target.textContent = kind === 'poster' ? '🖼 رفع ملصق' : '🖼 رفع غلاف';
+        showUploadBanner('فشل رفع الصورة: ' + err.message, true);
+      }
+    };
+    input.click();
+  }
 });
 
 /* ---------- content protection: per-episode flag + skip segments ---------- */
@@ -648,7 +801,8 @@ function addFiles(files) {
     const item = { id: ++qSeq, file, kind: isSub ? 'subtitle' : 'video', selected: false,
       title: parsed ? parsed.title : '', season: parsed ? parsed.season : 1,
       episode: parsed ? parsed.episode : '', quality: parsed ? parsed.quality : null,
-      status: parsed && parsed.title ? 'ready' : 'review', progress: 0, msg: '' };
+      status: parsed && parsed.title ? 'ready' : 'review', progress: 0, msg: '',
+      loadedBytes: 0, speedBps: 0, lastLoaded: 0, lastAt: 0 };
     const hit = item.title ? matchCatalog(item.title, item.season) : null;
     item.animeId = hit ? hit.id : null;
     // Anime chosen in the batch panel before adding files covers numbered-only ones.
@@ -663,15 +817,16 @@ function addFiles(files) {
   renderQueue();
   if ($('optAuto').checked) startUploads();
 }
-const STATUS = { ready: ['جاهز', ''], review: ['تحتاج مراجعة', 'warn'], running: ['يُرفع الآن…', 'run'],
-  done: ['تم ✓', 'ok'], error: ['فشل', 'bad'] };
+const STATUS = { ready: ['جاهز للرفع', 'ready'], review: ['⚠️ تحتاج مراجعة', 'warn'],
+  running: ['⬆️ جارٍ الرفع', 'run'], done: ['✓ اكتمل — نُشرت الحلقة', 'ok'],
+  error: ['✕ فشل الرفع', 'bad'] };
 function renderQueue() {
   $('queueCard').classList.toggle('hidden', !queue.length);
   $('queueBody').innerHTML = queue.map((it) => {
     const [label, cls] = STATUS[it.status] || [it.status, ''];
     const options = ['<option value="">— إنشاء/مطابقة بالاسم —</option>']
       .concat(catalog.map((a) => `<option value="${a.id}" ${a.id === it.animeId ? 'selected' : ''}>${escapeHtml(a.title_ar || a.title_en || ('#' + a.id))}</option>`)).join('');
-    return `<tr>
+    return `<tr class="state-${it.status}">
       <td><input type="checkbox" data-sel="${it.id}" ${it.selected ? 'checked' : ''}
         title="تحديد هذا الملف للتطبيق الجماعي"></td>
       <td class="fname" title="${escapeHtml(it.file.name)}">${escapeHtml(it.file.name)}<br>
@@ -680,10 +835,15 @@ function renderQueue() {
           <select data-f="animeId" data-id="${it.id}" style="margin-top:5px">${options}</select></td>
       <td><input type="number" min="1" value="${it.season}" data-f="season" data-id="${it.id}" style="width:64px"></td>
       <td><input type="number" min="0" value="${it.episode}" data-f="episode" data-id="${it.id}" style="width:74px"></td>
-      <td><span class="badge ${cls}">${label}</span>${it.msg ? `<div style="font-size:12px;color:var(--muted);margin-top:4px">${escapeHtml(it.msg)}</div>` : ''}</td>
-      <td><div class="bar"><i style="width:${it.progress}%"></i></div><span style="font-size:12px;color:var(--muted)">${it.progress}%</span></td>
+      <td><span class="badge ${cls}">${it.status === 'done' && it.kind === 'subtitle' ? '✓ اكتمل — رُبطت الترجمة' : label}</span>
+        <div data-item-msg="${it.id}" style="font-size:12.5px;color:${it.status === 'error' ? 'var(--bad)' : 'var(--muted)'};margin-top:5px;line-height:1.7">${escapeHtml(it.msg || '')}</div></td>
+      <td class="progressCell"><div class="progressTop">
+          <span class="progressPct" data-progress-pct="${it.id}">${it.progress}%</span>
+          <div class="bar ${it.status === 'done' ? 'done' : it.status === 'error' ? 'error' : it.status === 'review' ? 'review' : ''}" style="flex:1">
+            <i data-progress-fill="${it.id}" style="width:${it.progress}%"></i></div></div>
+        <div class="progressMeta" data-progress-meta="${it.id}">${fmtMB(itemBytes(it))} من ${fmtMB(it.file.size)}${it.status === 'running' ? ' · ' + fmtSpeed(it.speedBps) : ''}</div></td>
       <td style="white-space:nowrap">
-        ${it.status !== 'done' && it.status !== 'running' ? `<button class="btn small" data-act="one" data-id="${it.id}">رفع</button>` : ''}
+        ${it.status !== 'done' && it.status !== 'running' ? `<button class="btn small" data-act="one" data-id="${it.id}">${it.status === 'error' ? '↻ إعادة المحاولة' : 'رفع'}</button>` : ''}
         ${it.status !== 'running' ? `<button class="btn ghost small" data-act="del" data-id="${it.id}">حذف</button>` : ''}
       </td></tr>`;
   }).join('');
@@ -709,8 +869,13 @@ function renderQueue() {
   });
   const selAll = $('selectAll');
   selAll.checked = queue.length > 0 && queue.every((x) => x.selected);
-  selAll.onchange = () => { queue.forEach((x) => { x.selected = selAll.checked; }); renderQueue(); };
+  selAll.onchange = () => {
+    // Instant visual toggle only — never rebuild the whole table per click.
+    queue.forEach((x) => { x.selected = selAll.checked; });
+    document.querySelectorAll('#queueBody [data-sel]').forEach((el) => { el.checked = selAll.checked; });
+  };
   refreshBatchAlert();
+  renderUploadSummary();
   document.querySelectorAll('#queueBody [data-act]').forEach((el) => {
     el.onclick = async () => {
       const it = queue.find((x) => x.id === Number(el.dataset.id));
@@ -726,22 +891,57 @@ $('clearDoneBtn').onclick = () => {
 };
 $('startBtn').onclick = startUploads;
 async function startUploads() {
-  if (uploading) return;
+  if (uploading) { showUploadBanner('الرفع جارٍ أصلًا — تابع الشريط فوق', true); return; }
+  if (!queue.length) { showUploadBanner('أضف ملفات الحلقات أولًا ثم اضغط الرفع', true); return; }
+  const actionable = queue.filter((x) => x.status === 'ready' || x.status === 'error');
+  const review = queue.filter((x) => x.status === 'review');
+  if (!actionable.length && review.length) {
+    // Was the dead-button bug: review files were skipped silently.
+    for (const it of review) {
+      it.msg = !it.title && !it.animeId
+        ? 'ما بدأ الرفع: اختر الأنمي من لوحة «اختر الأنمي لهذه الملفات» فوق ثم اضغط تطبيق'
+        : it.episode === '' || it.episode === null
+          ? 'ما بدأ الرفع: اكتب رقم الحلقة أولًا'
+          : 'ما بدأ الرفع: راجع اسم الأنمي أو فعّل الإنشاء التلقائي';
+    }
+    renderQueue();
+    showUploadBanner(`ما بدأ الرفع: ${review.length} ملف يحتاج اختيار الأنمي أولًا — اختره فوق واضغط «تطبيق على الملفات»`, true);
+    $('batchPanel').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
   uploading = true;
+  showUploadBanner(`بدأ الرفع ⬆️ ${actionable.length} ملف — تابع الشريط فوق`);
   for (const it of queue) if (it.status === 'ready' || it.status === 'error') await processItem(it);
   uploading = false;
   const done = queue.filter((x) => x.status === 'done').length;
-  const review = queue.filter((x) => x.status === 'review').length;
-  $('queueMsg').textContent = done ? `اكتمل رفع ${done} ملف ✓` + (review ? ` — وبقي ${review} يحتاج مراجعة` : '') : '';
+  const reviewCount = queue.filter((x) => x.status === 'review').length;
+  const failed = queue.filter((x) => x.status === 'error').length;
+  $('queueMsg').textContent = done ? `اكتمل رفع ${done} ملف ✓` + (review ? ` — وبقي ${reviewCount} يحتاج مراجعة` : '') : '';
+  if (done && !failed && !reviewCount) showUploadBanner(`اكتمل الرفع ✓ نُشرت ${done} حلقة`);
+  else if (failed) showUploadBanner(`فشل رفع ${failed} ملف — شوف السبب الأحمر واضغط إعادة المحاولة`, true);
+  renderUploadSummary();
   loadStats();
 }
 
 /* Organize one file: match/create anime -> find/create episode ->
    upload file -> attach as source (or subtitle). Existing APIs only. */
 async function processItem(it) {
-  if (!it.title && !it.animeId) { it.status = 'review'; it.msg = 'اكتب اسم الأنمي أولًا'; renderQueue(); return; }
-  if (it.episode === '' || it.episode === null) { it.status = 'review'; it.msg = 'اكتب رقم الحلقة أولًا'; renderQueue(); return; }
-  it.status = 'running'; it.progress = 0; it.msg = 'جارٍ التنظيم…'; renderQueue();
+  if (!it.title && !it.animeId) {
+    it.status = 'review';
+    it.msg = 'ما بدأ الرفع: اختر الأنمي من لوحة «اختر الأنمي لهذه الملفات» فوق ثم اضغط تطبيق';
+    renderQueue();
+    showUploadBanner('ما بدأ الرفع: اختر الأنمي لهذا الملف أولًا من اللوحة فوق', true);
+    $('batchPanel').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
+  if (it.episode === '' || it.episode === null) {
+    it.status = 'review'; it.msg = 'ما بدأ الرفع: اكتب رقم الحلقة أولًا'; renderQueue();
+    showUploadBanner('ما بدأ الرفع: اكتب رقم الحلقة أولًا', true);
+    return;
+  }
+  it.status = 'running'; it.progress = 0; it.loadedBytes = 0; it.speedBps = 0;
+  it.lastLoaded = 0; it.lastAt = performance.now();
+  it.msg = 'جارٍ التنظيم قبل الرفع…'; activeUploads++; renderQueue();
   try {
     // 1) anime: chosen, matched, or auto-created (season > 1 = its own entry)
     let animeId = it.animeId;
@@ -770,8 +970,20 @@ async function processItem(it) {
       await api('PUT', `/api/admin/episodes/${ep.id}`, { state: 'published' });
     }
     // 3) upload the file itself (progress bar)
-    it.msg = 'جارٍ رفع الملف…'; renderQueue();
-    const up = await uploadFile(it.file, (pct) => { it.progress = pct; renderQueue(); });
+    it.msg = '⬆️ جارٍ رفع الملف… لا تغلق الصفحة'; renderQueue();
+    const up = await uploadFile(it.file, (loaded, total, sentDone) => {
+      const now = performance.now();
+      const dt = (now - it.lastAt) / 1000;
+      if (dt >= 0.25 && loaded >= it.lastLoaded) {
+        const instant = (loaded - it.lastLoaded) / dt;
+        it.speedBps = it.speedBps ? it.speedBps * 0.65 + instant * 0.35 : instant;
+        it.lastLoaded = loaded; it.lastAt = now;
+      }
+      it.loadedBytes = loaded;
+      it.progress = total ? Math.min(100, Math.round(loaded / total * 100)) : 0;
+      if (sentDone) it.msg = 'اكتمل إرسال الملف ✓ جارٍ ربطه ونشر الحلقة…';
+      updateProgressUI(it); // direct DOM update — no table rebuild, bar never disappears
+    });
     // 4) attach to the episode
     if (it.kind === 'subtitle') {
       await api('POST', '/api/admin/subtitles', { episode_id: ep.id, language: 'ar',
@@ -780,11 +992,21 @@ async function processItem(it) {
     } else {
       await api('POST', '/api/admin/sources', { episode_id: ep.id, server_name: 'NIRAV', url: up.url,
         kind: /\.m3u8$/i.test(it.file.name) ? 'hls' : 'direct', quality: it.quality || '720p' });
-      it.msg = `في مكانها: الحلقة ${it.episode}${it.season > 1 ? ' — الموسم ' + it.season : ''} ✓`;
+      it.msg = $('optPublish').checked
+        ? `اكتمل ✓ نُشرت الحلقة ${it.episode}${it.season > 1 ? ' — الموسم ' + it.season : ''} وتظهر في التطبيق الآن`
+        : `اكتمل الرفع ✓ الحلقة ${it.episode} بانتظار المراجعة قبل النشر`;
     }
-    it.progress = 100; it.status = 'done';
+    it.progress = 100; it.loadedBytes = it.file.size; it.speedBps = 0; it.status = 'done';
+    showUploadBanner(it.kind === 'subtitle'
+      ? `اكتمل ✓ رُبطت ترجمة الحلقة ${it.episode}`
+      : $('optPublish').checked ? `اكتمل ✓ نُشرت الحلقة ${it.episode}`
+      : `اكتمل رفع الحلقة ${it.episode} ✓ بانتظار المراجعة`);
   } catch (e) {
-    it.status = 'error'; it.msg = e.message;
+    it.status = 'error'; it.speedBps = 0;
+    it.msg = 'فشل: ' + e.message + ' — اضغط «إعادة المحاولة»';
+    showUploadBanner('فشل رفع ' + it.file.name + ': ' + e.message, true);
+  } finally {
+    activeUploads = Math.max(0, activeUploads - 1);
   }
   renderQueue();
 }
