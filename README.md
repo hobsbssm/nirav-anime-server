@@ -35,6 +35,17 @@ node test/automation.js     # automation tests
    | `GOOGLE_DRIVE_API_KEY` | For Drive-folder ingest (see Automation) |
    | `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | For S3/R2 bucket ingest |
    | `INGEST_WEBHOOK_SECRET` | Secret for the ingest webhook |
+| `FCM_SERVICE_ACCOUNT_PATH` | Firebase service-account JSON path for instant push (default `/etc/secrets/nirav-firebase-adminsdk.json` — upload as Render **Secret File** named exactly `nirav-firebase-adminsdk.json`). Alternative: `FCM_SERVICE_ACCOUNT_JSON` with the full JSON. Without either, push is inert and broadcast polling still delivers. |
+
+## Instant push (FCM)
+Broadcasts created in the admin app are pushed via FCM HTTP v1 to every
+device registered through `POST /api/public/devices {deviceId, fcmToken,
+platform}` — high priority, channel `broadcasts_v2`, default sound +
+vibration, deep-link data (`broadcastId`, `serverAnimeId`,
+`serverEpisodeId`). Invalid tokens (`UNREGISTERED`) are pruned.
+Followers-audience broadcasts are **not** pushed (follows are
+account-based, devices are guest-registered) — polling delivers them.
+`/api/health` reports `push.configured` + registered device count.
 
 ### Honest free-tier limits
 - Free web services sleep after ~15 min idle (first request 30–60 s).
@@ -119,3 +130,18 @@ username, temporary password (forced change on first login), and steps.
   Free-form text only delivers inside the 24 h customer-service window —
   use an approved template for first contact.
 Only temporary passwords are sent; sends are audit-logged without values.
+
+## Permanent database persistence (free tier)
+Render free disk is ephemeral: every redeploy wipes `nirav.db` (admin
+account, catalog, settings — live incident 2026-12-12). Implemented
+route: `src/persistence.js` snapshots SQLite (`VACUUM INTO`) every
+`BACKUP_INTERVAL_SEC` (default 300) to the owner's S3/Cloudflare R2
+bucket (free 10 GB) and `src/boot.js` restores it on boot when the
+local DB is gone. Enable with env: `BACKUP_S3_ENDPOINT`,
+`BACKUP_S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`
+(optional `BACKUP_S3_KEY`, `BACKUP_S3_REGION`). Inert until set.
+Postgres (Neon/Supabase free) was evaluated and deferred: the server
+has ~190 synchronous `db.prepare` call sites and zero dependencies;
+a Postgres driver is async-only, so migration = full storage-layer
+rewrite. Snapshot/restore gives the same durability outcome now;
+revisit Postgres if write volume/concurrency ever demands it.
