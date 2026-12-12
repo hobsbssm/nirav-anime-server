@@ -273,6 +273,8 @@ const ai = require('./ai')({ db, now, audit, send, err, readJson, requirePerm, c
 const appstate = require('./appstate')({ db, getSetting, audit, send, err, readJson, requirePerm });
 // FCM instant push for broadcasts — additive, inert without credentials.
 const fcm = require('./fcm').createFcm({ db });
+// AniList metadata search for upload assignment (find ANY anime by name).
+const anilist = require('./anilist');
 
 // ---------- employee WhatsApp welcome ----------
 function normalizeMobile(mobile) {
@@ -845,6 +847,46 @@ const server = http.createServer(async (req, res) => {
         audit(a, 'upload', stored, 'ok', ip);
         const base = PUBLIC_BASE_URL || `http://${req.headers.host}`;
         return send(res, 201, { ok: true, file: stored, bytes: buf.length, url: `${base}/media/${encodeURIComponent(stored)}` });
+      }
+      // ---- AniList search: find ANY anime by name (not only local catalog) ----
+      if (p === '/api/admin/anilist/search' && req.method === 'GET') {
+        const a = requirePerm(req, res, 'anime'); if (!a) return;
+        const query = String(q.q || '').trim();
+        if (query.length < 2) return send(res, 200, { items: [] });
+        let media;
+        try { media = await anilist.search(query); }
+        catch (e) { return err(res, 502, 'تعذّر البحث في AniList حاليًا — جرّب بعد قليل أو أنشئ الأنمي بالاسم'); }
+        const items = media.map((m) => {
+          const local = db.prepare(
+            'SELECT id FROM anime WHERE anilist_id=? AND deleted_at IS NULL').get(m.id);
+          return { ...anilist.toResult(m), localAnimeId: local ? local.id : null,
+            inCatalog: !!local };
+        });
+        return send(res, 200, { items });
+      }
+      // Picking an AniList result creates/links the local catalog anime
+      // with full metadata, ready for batch episode assignment.
+      if (p === '/api/admin/anime/from-anilist' && req.method === 'POST') {
+        const a = requirePerm(req, res, 'anime'); if (!a) return;
+        const b = await readJson(req);
+        const anilistId = parseInt(b.anilistId || b.anilist_id, 10);
+        if (!anilistId) return err(res, 400, 'anilistId required');
+        const existing = db.prepare(
+          'SELECT * FROM anime WHERE anilist_id=? AND deleted_at IS NULL').get(anilistId);
+        if (existing) return send(res, 200, { anime: publicAnime(existing), created: false });
+        let m;
+        try { m = await anilist.byId(anilistId); }
+        catch (e) { return err(res, 502, 'تعذّر جلب بيانات الأنمي من AniList حاليًا — جرّب بعد قليل'); }
+        if (!m) return err(res, 404, 'لم أجد هذا الأنمي في AniList');
+        const row = anilist.toAnimeRow(m, b.titleAr || b.title_ar || null);
+        const cols = Object.keys(row);
+        const info = db.prepare(
+          `INSERT INTO anime(${cols.join(',')},created_at,updated_at)
+           VALUES(${cols.map(() => '?').join(',')},?,?)`)
+          .run(...cols.map((c) => row[c]), now(), now());
+        const created = db.prepare('SELECT * FROM anime WHERE id=?').get(info.lastInsertRowid);
+        audit(a, 'anime.create_from_anilist', String(anilistId), 'ok', ip);
+        return send(res, 201, { anime: publicAnime(created), created: true });
       }
       // staff / employee management (super admin only for create/role/permission changes)
       const staffView = (r) => ({ id: r.id, username: r.username, email: r.email, full_name: r.full_name,

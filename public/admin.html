@@ -60,6 +60,13 @@ h2{margin:4px 0 14px;font-size:19px}
 .scope label{display:flex;align-items:center;gap:8px;margin:0;color:var(--text);cursor:pointer}
 .scope input{width:auto;accent-color:var(--red);transform:scale(1.25)}
 td input[type=checkbox],th input[type=checkbox]{width:auto;accent-color:var(--red);transform:scale(1.3);cursor:pointer}
+.aniResults{margin-top:8px;display:flex;flex-direction:column;gap:8px;max-height:380px;overflow-y:auto}
+.aniItem{display:flex;gap:12px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:8px;cursor:pointer;text-align:right;width:100%;color:var(--text)}
+.aniItem:hover{border-color:var(--red)}
+.aniItem img{width:46px;height:64px;object-fit:cover;border-radius:8px;background:#26262E;flex:none}
+.aniItem .t{font-weight:700;font-size:14.5px;line-height:1.5}
+.aniItem .s{color:var(--muted);font-size:12.5px;line-height:1.7}
+.aniState{color:var(--muted);font-size:13px;margin-top:8px;line-height:1.8}
 </style>
 </head>
 <body>
@@ -116,9 +123,12 @@ td input[type=checkbox],th input[type=checkbox]{width:auto;accent-color:var(--re
         وتقدر تعدّل أي ملف لوحده من القائمة تحت.</p>
       <div class="grid3">
         <div>
-          <label>ابحث واختر أنمي موجودًا في الكتالوج</label>
-          <input id="batchSearch" placeholder="ابحث بالاسم…">
-          <select id="batchAnime" style="margin-top:8px"><option value="">— اختر من الكتالوج —</option></select>
+          <label>ابحث عن أي أنمي بالاسم — كل الأنميات موجودة</label>
+          <input id="batchSearch" placeholder="اكتب اسم الأنمي… مثال: Tongari Boushi no Atelier" autocomplete="off">
+          <div class="aniState" id="anilistState">اكتب حرفين على الأقل وسيبحث الموقع في AniList عن كل الأنميات، مو بس اللي في كتالوجك.</div>
+          <div class="aniResults" id="anilistResults"></div>
+          <label>أو اختر من كتالوجك الحالي</label>
+          <select id="batchAnime"><option value="">— اختر من الكتالوج —</option></select>
         </div>
         <div>
           <label>أو أنشئ أنمي جديدًا بالاسم</label>
@@ -490,7 +500,74 @@ function renderBatchOptions() {
     `<option value="${a.id}">${escapeHtml(a.title_ar || a.title_en || ('#' + a.id))}</option>`).join('');
   if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
 }
-$('batchSearch').oninput = renderBatchOptions;
+/* Live AniList search: ALL anime by name, not only the local catalog.
+   Picking a result creates/links it locally with metadata, then applies. */
+let anilistTimer = null, anilistSeq = 0;
+$('batchSearch').oninput = () => {
+  renderBatchOptions(); // local catalog filter stays instant
+  const q = $('batchSearch').value.trim();
+  clearTimeout(anilistTimer);
+  if (q.length < 2) {
+    $('anilistResults').innerHTML = '';
+    $('anilistState').textContent = 'اكتب حرفين على الأقل وسيبحث الموقع في AniList عن كل الأنميات، مو بس اللي في كتالوجك.';
+    return;
+  }
+  $('anilistState').textContent = 'جارٍ البحث في AniList…';
+  anilistTimer = setTimeout(() => searchAniList(q), 400);
+};
+async function searchAniList(q) {
+  const seq = ++anilistSeq;
+  try {
+    const r = await api('GET', '/api/admin/anilist/search?q=' + encodeURIComponent(q));
+    if (seq !== anilistSeq) return; // stale response
+    const items = r.items || [];
+    if (!items.length) {
+      $('anilistResults').innerHTML = '';
+      $('anilistState').textContent = `ما لقينا أنمي بهذا الاسم «${q}» في AniList — جرّب الاسم بالإنجليزية أو الروماجي، أو أنشئه بالاسم من الخانة الثانية.`;
+      return;
+    }
+    $('anilistState').textContent = `لقينا ${items.length} نتيجة في AniList — اضغط الأنمي الصح وسيُضاف لكتالوجك ببياناته ويُطبَّق على ملفاتك:`;
+    $('anilistResults').innerHTML = items.map((it) => {
+      const title = it.titleEnglish || it.titleRomaji || it.titleNative || ('#' + it.anilistId);
+      const sub = [it.titleRomaji && it.titleRomaji !== title ? it.titleRomaji : null,
+        it.year, it.format, it.episodes ? it.episodes + ' حلقة' : null,
+        it.isAdult ? '🔞 للبالغين' : null,
+        it.inCatalog ? '✓ موجود في كتالوجك' : null].filter(Boolean).join(' · ');
+      return `<button type="button" class="aniItem" data-anilist="${it.anilistId}">
+        ${it.posterUrl ? `<img src="${escapeHtml(it.posterUrl)}" alt="" loading="lazy">` : '<img alt="">'}
+        <span><span class="t">${escapeHtml(title)}</span><br><span class="s">${escapeHtml(sub)}</span></span>
+      </button>`;
+    }).join('');
+    $('anilistResults').querySelectorAll('[data-anilist]').forEach((btn) => {
+      btn.onclick = () => pickAniList(Number(btn.dataset.anilist));
+    });
+  } catch (e) {
+    if (seq !== anilistSeq) return;
+    $('anilistResults').innerHTML = '';
+    $('anilistState').textContent = 'تعذّر البحث في AniList حاليًا (' + e.message + ') — تقدر تنشئ الأنمي بالاسم من الخانة الثانية وتكمل رفعك عادي.';
+  }
+}
+async function pickAniList(anilistId) {
+  const msg = $('batchMsg');
+  msg.style.color = ''; msg.textContent = 'جارٍ إضافة الأنمي لكتالوجك ببياناته…';
+  try {
+    const r = await api('POST', '/api/admin/anime/from-anilist', { anilistId });
+    const anime = r.anime;
+    if (!catalog.some((a) => a.id === anime.id)) catalog.push(anime);
+    renderCatalog($('catSearch').value);
+    renderBatchOptions();
+    $('batchAnime').value = String(anime.id);
+    $('batchNewTitle').value = '';
+    $('anilistResults').innerHTML = '';
+    $('anilistState').textContent = r.created
+      ? 'أُضيف الأنمي لكتالوجك بملصقه وبياناته ✓'
+      : 'هذا الأنمي موجود في كتالوجك أصلًا ✓';
+    await applyBatch();
+  } catch (e) {
+    msg.style.color = 'var(--bad)';
+    msg.textContent = 'تعذّرت إضافة الأنمي: ' + e.message;
+  }
+}
 $('batchAnime').onchange = () => { if ($('batchAnime').value) $('batchNewTitle').value = ''; };
 $('batchNewTitle').oninput = () => { if ($('batchNewTitle').value.trim()) $('batchAnime').value = ''; };
 
@@ -516,7 +593,7 @@ async function resolveBatchAnime() {
   if (!hit) return null;
   return { animeId: hit.id, title: hit.title_ar || hit.title_en || '', season };
 }
-$('batchApplyBtn').onclick = async () => {
+async function applyBatch() {
   const msg = $('batchMsg');
   msg.style.color = ''; msg.textContent = '';
   let preset;
@@ -544,7 +621,8 @@ $('batchApplyBtn').onclick = async () => {
     ? `طُبّق «${preset.title}» على ${targets.length} ملف ✓`
     : `حُفظ الاختيار «${preset.title}» — أضف الملفات وستأخذه تلقائيًا ✓`;
   if (targets.length && $('optAuto').checked) startUploads();
-};
+}
+$('batchApplyBtn').onclick = applyBatch;
 function refreshBatchAlert() {
   const pending = queue.filter((it) =>
     it.status !== 'done' && it.status !== 'running' && !it.title && !it.animeId);
