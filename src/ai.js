@@ -31,6 +31,9 @@ const SYSTEM_PROMPT = `أنت «مساعد نيراف الذكي»، مساعد 
 - لا تخترع أماكن بطاقات أو أزرار أو شاشات؛ لا تذكر بطاقة إجراء إلا إذا رجعت لك الأداة بحالة انتظار موافقة فعلًا.
 - اكتب بعربية صافية بسيطة: ممنوع تنسيق ماركداون مثل النجوم المزدوجة والعناوين، وممنوع المصطلحات الإنجليزية؛ اكتب أسماء الأنمي كما هي فقط.
 - لا تخترع بيانات: إذا لم تجد معلومة من الأدوات، قل ذلك بصراحة.
+- الصدق بالأرقام قاعدة لا تُكسر: لا تقل أبدًا إن المزامنة أو السحب أو الاستيراد أو النشر «انتهى» أو «جاهز» أو «تم» إلا إذا رجعت لك الأداة بأرقام تثبت ذلك. إذا كان عدد الملفات المفحوصة أو المستوردة صفرًا، قل بصراحة إنه لم يُضف شيء.
+- قبل أي كلام عن مجلدات سحابية أو سحب تلقائي، تحقق من حالة الأتمتة بالأداة. إذا لم تكن هناك مصادر سحب مربوطة ومفعّلة، قل حرفيًا: «ما عندك مجلدات سحابية مربوطة، الحلقات تنضاف بالرفع من موقع الرفع أو تطبيق الإدارة» ووجّهه هناك، ولا تدّعِ أنك سحبت أو زامنت شيئًا.
+- بعد أي إجراء نفّذته، اذكر الأرقام الحقيقية من نتيجة الأداة: عدد الأنمي، وعدد الحلقات المنشورة، وعدد الحلقات بانتظار المصدر. لا أرقام من عندك.
 - كن مختصرًا وعمليًا، واستخدم الأدوات بدل التخمين.`;
 
 const PIRACY_RE = /(قرصنة|مقرصن|مهكّر|مهكر|تورنت|torrent|pirat|سرقة الحلقات|اسرق|روابط مشاهدة مجانية|مواقع مشاهدة مجانية|نزّ?ل (لي )?(الحلقة|الحلقات) من (موقع|النت|الإنترنت)|جيب (لي )?(الحلقة|الحلقات) من (موقع|النت)|ابحث عن (رابط|سيرفر) (مشاهدة|بث) مجاني)/i;
@@ -125,6 +128,25 @@ module.exports = function createAi(ctx) {
     return { query: q, results, note: 'نتائج بحث معلوماتية — اذكر المصادر للمستخدم' };
   }
 
+  // Real catalog numbers, attached to action results so the assistant
+  // (and the deterministic verified line) report counts, not claims.
+  function catalogCounts() {
+    const c = (sql) => db.prepare(sql).get().c;
+    return {
+      anime: c('SELECT COUNT(*) c FROM anime WHERE deleted_at IS NULL'),
+      episodes: c('SELECT COUNT(*) c FROM episodes'),
+      publishedEpisodes: c(`SELECT COUNT(*) c FROM episodes e WHERE e.state='published'
+        AND EXISTS (SELECT 1 FROM sources s WHERE s.episode_id=e.id AND s.enabled=1)`),
+      pendingSource: c("SELECT COUNT(*) c FROM episodes WHERE state='pending_source'"),
+      awaitingReview: c("SELECT COUNT(*) c FROM episodes WHERE state='review'"),
+      scheduled: c("SELECT COUNT(*) c FROM episodes WHERE state='scheduled'"),
+      sources: c('SELECT COUNT(*) c FROM sources WHERE enabled=1'),
+    };
+  }
+  const countsAr = (k) =>
+    `الأرقام المؤكدة: الأنمي ${k.anime}، الحلقات المنشورة ${k.publishedEpisodes}، بانتظار المصدر ${k.pendingSource}` +
+    (k.awaitingReview ? `، بانتظار المراجعة ${k.awaitingReview}` : '') + '.';
+
   // ---------- tools ----------
   // perm: RBAC permission required. write: true -> proposed action + owner confirm.
   const TOOLS = {
@@ -180,15 +202,23 @@ module.exports = function createAi(ctx) {
         WHERE e.state IN ('scheduled','pending_source') OR e.release_date >= date('now','-7 days')
         ORDER BY COALESCE(e.scheduled_at,e.release_date) ASC LIMIT 50`).all() },
     automation_status: { perm: 'dashboard', write: false,
-      desc: 'Automation status: AniList sync, ingest sources, auto-publish, recent logs, unread notifications.',
+      desc: 'Automation status with VERIFIED counts: configured ingest sources (drive/s3/rss/webhook/inbox) + env keys present, last ingest run, files seen/imported totals, AniList sync, auto-publish, catalog counts, recent logs. Check this before claiming anything about cloud folders or sync.',
       params: {}, required: [],
-      run: async () => ({
-        anilistSyncEnabled: getSetting('anilist_sync_enabled', '1') === '1',
-        autoPublish: getSetting('auto_publish', '1') === '1',
-        ingestSources: db.prepare('SELECT id,kind,name,enabled,last_poll_at,last_status FROM ingest_sources').all(),
-        recentLogs: db.prepare('SELECT job,ok,detail,created_at FROM sync_log ORDER BY id DESC LIMIT 10').all(),
-        unreadNotifications: db.prepare('SELECT COUNT(*) c FROM admin_notifications WHERE is_read=0').get().c,
-      }) },
+      run: async () => {
+        const ingest = automation.ingestStatus();
+        return {
+          anilistSyncEnabled: getSetting('anilist_sync_enabled', '1') === '1',
+          anilistLastSyncAt: getSetting('anilist_last_sync_at', null),
+          autoPublish: getSetting('auto_publish', '1') === '1',
+          ingest,
+          catalog: catalogCounts(),
+          recentLogs: db.prepare('SELECT job,ok,detail,created_at FROM sync_log ORDER BY id DESC LIMIT 10').all(),
+          unreadNotifications: db.prepare('SELECT COUNT(*) c FROM admin_notifications WHERE is_read=0').get().c,
+          note: ingest.configured
+            ? 'اذكر الأرقام كما هي: المصادر المفعّلة، آخر تشغيل، ما استُورد فعلًا.'
+            : 'لا مصادر سحب مربوطة. قل حرفيًا: «ما عندك مجلدات سحابية مربوطة، الحلقات تنضاف بالرفع من موقع الرفع أو تطبيق الإدارة» ولا تدّعِ سحبًا أو مزامنة.',
+        };
+      } },
     web_search: { perm: 'dashboard', write: false,
       desc: 'Search the web for anime INFORMATION only (news, dates, facts). Never for episode files or watch/download links.',
       params: { query: { type: 'string' } }, required: ['query'],
@@ -392,13 +422,17 @@ module.exports = function createAi(ctx) {
       params: { job: { type: 'string' } }, required: ['job'],
       prepare: async (a) => {
         if (!['anilist', 'ingest', 'scheduled'].includes(a.job)) throw new Error('وظيفة غير معروفة');
+        if (a.job === 'ingest' && !automation.ingestStatus().configured)
+          return { args: a, summary: 'فحص مصادر السحب: لا مجلدات سحابية مربوطة' };
         const names = { anilist: 'مزامنة مواعيد AniList', ingest: 'سحب مجلداتك السحابية', scheduled: 'نشر المجدول' };
         return { args: a, summary: `تشغيل الأتمتة الآن: ${names[a.job]}` };
       },
       execute: async (a) => {
-        if (a.job === 'anilist') return automation.runAniListSync();
-        if (a.job === 'ingest') return automation.runIngest();
-        return automation.runScheduledPublish();
+        let result;
+        if (a.job === 'anilist') result = await automation.runAniListSync();
+        else if (a.job === 'ingest') result = await automation.runIngest(true);
+        else result = automation.runScheduledPublish();
+        return { job: a.job, ...result, catalog: catalogCounts() };
       } },
   };
 
@@ -410,7 +444,7 @@ module.exports = function createAi(ctx) {
     }));
   }
 
-  async function executeTool(name, args, admin, ip, proposed) {
+  async function executeTool(name, args, admin, ip, out) {
     const tool = TOOLS[name];
     if (!tool) return { error: `unknown tool ${name}` };
     if (!can(admin, tool.perm)) return { error: `صلاحيتك لا تسمح بأداة ${name}` };
@@ -425,21 +459,26 @@ module.exports = function createAi(ctx) {
       const isSafe = typeof tool.safe === 'function' ? tool.safe(args) : tool.safe === true;
       if (isSafe) {
         // Safe arrange action: execute directly, no approval card/step.
+        // It is reported under executedActions, NEVER in actions[] —
+        // the installed admin app renders actions[] as «يحتاج موافقتك»
+        // cards, which contradicted «تم التنفيذ» (live screenshot).
         const result = await tool.execute(prep.args);
         const info = db.prepare(`INSERT INTO ai_actions(admin_id,tool,args_json,summary,status,result_json,created_at,decided_at)
           VALUES(?,?,?,?,'executed',?,?,?)`)
           .run(admin.id, name, JSON.stringify(prep.args), prep.summary,
             JSON.stringify(result || {}), now(), now());
-        proposed.push({ id: Number(info.lastInsertRowid), tool: name,
-          summary: prep.summary, status: 'executed' });
+        out.executed.push({ id: Number(info.lastInsertRowid), tool: name,
+          summary: prep.summary, status: 'executed', needsApproval: false, label: 'تم التنفيذ' });
         audit(admin, `ai.action.${name}`, String(info.lastInsertRowid), 'ok', ip);
         return { status: 'executed', summary: prep.summary, result,
-          note: 'تم التنفيذ مباشرة بدون موافقة — أخبر المالك بما تم فعلًا بعربية بسيطة' };
+          catalog: catalogCounts(),
+          note: 'تم التنفيذ مباشرة بدون موافقة. أخبر المالك بالأرقام الحقيقية من النتيجة فقط، ولا تقل إن شيئًا جاهز أو منشور إلا إذا أثبتته الأرقام' };
       }
       const info = db.prepare(`INSERT INTO ai_actions(admin_id,tool,args_json,summary,status,created_at)
         VALUES(?,?,?,?,'pending',?)`).run(admin.id, name, JSON.stringify(prep.args), prep.summary, now());
-      const action = { id: Number(info.lastInsertRowid), tool: name, summary: prep.summary, status: 'pending' };
-      proposed.push(action);
+      const action = { id: Number(info.lastInsertRowid), tool: name, summary: prep.summary,
+        status: 'pending', needsApproval: true, label: 'إجراء مقترح — يحتاج موافقتك' };
+      out.pending.push(action);
       audit(admin, `ai.propose.${name}`, String(action.id), 'ok', ip);
       return { status: 'awaiting_owner_confirmation', action_id: action.id, summary: prep.summary,
         note: 'هذا إجراء تدميري يحتاج موافقة المالك قبل تنفيذه' };
@@ -598,6 +637,21 @@ module.exports = function createAi(ctx) {
           lines.push(`راجعت الحلقات الناقصة:\n- بانتظار المصدر: ${p}${p ? '\n' + fmt(result.pendingSource) : ''}\n- بانتظار المراجعة: ${rv}${rv ? '\n' + fmt(result.awaitingReview) : ''}\n- منشورة بدون مصدر: ${ns}${ns ? '\n' + fmt(result.publishedNoSource) : ''}`);
           if (!p && !rv && !ns) lines.push('لا توجد حلقات ناقصة — كل شيء مكتمل ✅');
         }
+      } else if (name === 'automation_status' && result.ingest) {
+        lines.push(result.ingest.configured
+          ? `مصادر السحب المفعّلة: ${result.ingest.enabledSources}، ملفات شوهدت: ${result.ingest.filesSeenTotal}، استُورد منها: ${result.ingest.importedTotal}. ${countsAr(result.catalog)}`
+          : `ما عندك مجلدات سحابية مربوطة، الحلقات تنضاف بالرفع من موقع الرفع أو تطبيق الإدارة. ${countsAr(result.catalog)}`);
+      } else if (name === 'run_automation_sync' && result.result) {
+        const r = result.result;
+        if (r.job === 'ingest' && !r.configured)
+          lines.push(`ما عندك مجلدات سحابية مربوطة، الحلقات تنضاف بالرفع من موقع الرفع أو تطبيق الإدارة. ما انسحب ولا انضاف شيء. ${countsAr(r.catalog)}`);
+        else if (r.job === 'ingest')
+          lines.push(`فحصت ${r.checkedFiles} ملف من ${r.enabledSources} مصدر، استُورد ${r.imported} (نُشر ${r.published}). ${countsAr(r.catalog)}`);
+        else if (r.job === 'anilist')
+          lines.push(r.skipped ? 'مزامنة AniList موقوفة في الإعدادات، ما تغيّر شيء.'
+            : `زامنت ${r.checked || 0} أنمي، أُنشئت ${r.created || 0} حلقة بانتظار المصدر. ${countsAr(r.catalog)}`);
+        else if (r.job === 'scheduled')
+          lines.push(`نُشرت ${r.published || 0} حلقة مجدولة. ${countsAr(r.catalog)}`);
       } else if (name === 'list_anime' && Array.isArray(result)) {
         lines.push(result.length
           ? 'الأنمي في كتالوجك:\n' + result.slice(0, 15).map((x) => `• ${x.title_ar || x.title_en} (${x.episode_rows} حلقة)`).join('\n')
@@ -606,6 +660,29 @@ module.exports = function createAi(ctx) {
     }
     return lines.join('\n\n');
   }
+
+  // Server-generated honesty line appended to the model's reply whenever
+  // automation ran or a safe action executed — real numbers reach the
+  // owner even if the model embellishes (live incident 2026-12-12:
+  // «انتهت المزامنة وكل الأمور جاهزة» with zero sources/files).
+  function verifiedLine(results, executed) {
+    const parts = [];
+    for (const { name, result } of results) {
+      if (!result || result.error) continue;
+      if (name === 'automation_status' || name === 'run_automation_sync') {
+        const s = summarizeToolResults([{ name, result }]);
+        if (s) parts.push(s);
+      }
+    }
+    if (executed.length && !parts.length) parts.push(countsAr(catalogCounts()));
+    return parts.join('\n');
+  }
+  const withVerified = (reply, results, executed) => {
+    const v = verifiedLine(results, executed);
+    const base = String(reply || '').trim();
+    if (!v || base.includes(v)) return base;
+    return base ? `${base}\n\n${v}` : v;
+  };
 
   const SETUP = {
     configured: false,
@@ -658,19 +735,20 @@ module.exports = function createAi(ctx) {
       // deterministic piracy refusal — before any model call
       if (PIRACY_RE.test(lastUser)) {
         audit(a, 'ai.refusal', null, 'refused', ip);
-        send(res, 200, { reply: REFUSAL_AR, actions: [], refused: true });
+        send(res, 200, { reply: REFUSAL_AR, actions: [], executedActions: [], refused: true });
         return true;
       }
 
       const messages = [{ role: 'system', content: SYSTEM_PROMPT }, ...history];
-      const proposed = [];
+      const act = { pending: [], executed: [] };
       const toolResults = [];
       try {
         for (let step = 0; step < 6; step++) {
           const out = await callLlm(cfg, messages);
           if (!out.toolCalls.length) {
             audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'ok', ip);
-            send(res, 200, { reply: cleanReply(out.content) || 'تم.', actions: proposed });
+            send(res, 200, { reply: withVerified(cleanReply(out.content) || 'تم.', toolResults, act.executed),
+              actions: act.pending, executedActions: act.executed });
             return true;
           }
           messages.push({ role: 'assistant', content: out.content || '',
@@ -678,7 +756,7 @@ module.exports = function createAi(ctx) {
             tool_calls: out.toolCalls.map((tc) => ({ id: tc.id, type: 'function',
               function: { name: tc.name, arguments: JSON.stringify(tc.args) } })) });
           for (const tc of out.toolCalls) {
-            const result = await executeTool(tc.name, tc.args || {}, a, ip, proposed);
+            const result = await executeTool(tc.name, tc.args || {}, a, ip, act);
             toolResults.push({ name: tc.name, result });
             messages.push({ role: 'tool', tool_call_id: tc.id, name: tc.name,
               content: JSON.stringify(result).slice(0, 6000) });
@@ -686,14 +764,15 @@ module.exports = function createAi(ctx) {
         }
         audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'step-limit', ip);
         send(res, 200, { reply: summarizeToolResults(toolResults) ||
-          'نفّذت عدة خطوات، وكلّمني لو تبغى أكمّل.', actions: proposed });
+          'نفّذت عدة خطوات، وكلّمني لو تبغى أكمّل.',
+          actions: act.pending, executedActions: act.executed });
       } catch (e) {
         logAiError(`ai.chat ${cfg.provider}/${cfg.model}`, e);
         // Provider failed AFTER read tools ran -> answer from real data.
         const local = summarizeToolResults(toolResults);
         if (local) {
           audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'fallback-local', ip);
-          send(res, 200, { reply: cleanReply(local), actions: proposed });
+          send(res, 200, { reply: cleanReply(local), actions: act.pending, executedActions: act.executed });
           return true;
         }
         // Tool-calling request rejected (e.g. schema 400) -> retry once
@@ -703,7 +782,7 @@ module.exports = function createAi(ctx) {
             const out = await callLlm(cfg, messages, { noTools: true });
             if (out.content) {
               audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'fallback-notools', ip);
-              send(res, 200, { reply: cleanReply(out.content), actions: proposed });
+              send(res, 200, { reply: cleanReply(out.content), actions: act.pending, executedActions: act.executed });
               return true;
             }
           } catch (e2) { logAiError('ai.chat no-tools retry', e2); }
