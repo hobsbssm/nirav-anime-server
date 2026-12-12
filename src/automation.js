@@ -220,25 +220,76 @@ module.exports = function createAutomation(ctx) {
     return { checked: files.length, results };
   }
 
-  async function runIngest() {
+  // Honest ingest state for the AI assistant / admin UI. Counts and
+  // configuration booleans only — never config values or secrets.
+  const NO_INGEST_AR = 'ما عندك مجلدات سحابية مربوطة، الحلقات تنضاف بالرفع من موقع الرفع أو تطبيق الإدارة';
+  function ingestStatus() {
+    const rows = db.prepare('SELECT id,kind,name,enabled,last_poll_at,last_status,config FROM ingest_sources ORDER BY id').all();
+    const sources = rows.map((s) => {
+      let cfg = {}; try { cfg = JSON.parse(s.config || '{}'); } catch {}
+      const configured = s.kind === 'drive' ? !!cfg.folderId
+        : s.kind === 's3' ? !!(cfg.endpoint && cfg.bucket)
+        : s.kind === 'rss' ? !!cfg.url
+        : true; // webhook / inbox need no per-source config
+      return { id: s.id, kind: s.kind, name: s.name, enabled: !!s.enabled,
+        configured, lastPollAt: s.last_poll_at, lastStatus: s.last_status };
+    });
+    const byKind = {};
+    for (const s of sources) byKind[s.kind] = (byKind[s.kind] || 0) + 1;
+    const seen = db.prepare(`SELECT result, COUNT(*) c FROM ingest_seen GROUP BY result`).all();
+    const seenByResult = Object.fromEntries(seen.map((r) => [r.result, r.c]));
+    const lastRun = db.prepare(`SELECT job,ok,detail,created_at FROM sync_log
+      WHERE job IN ('ingest-run','ingest') ORDER BY id DESC LIMIT 1`).get() || null;
+    const enabledSources = sources.filter((s) => s.enabled).length;
+    return {
+      configured: enabledSources > 0,
+      totalSources: sources.length,
+      enabledSources,
+      byKind,
+      sources,
+      envConfigured: {
+        driveApiKey: !!process.env.GOOGLE_DRIVE_API_KEY,
+        s3Keys: !!(process.env.S3_ACCESS_KEY_ID && process.env.S3_SECRET_ACCESS_KEY),
+        webhookSecret: !!(process.env.INGEST_WEBHOOK_SECRET || getSetting('ingest_webhook_secret', '')),
+      },
+      filesSeenTotal: seen.reduce((a, r) => a + r.c, 0),
+      importedTotal: (seenByResult.published || 0) + (seenByResult.review || 0),
+      seenByResult,
+      lastRun,
+      note: enabledSources === 0 ? NO_INGEST_AR : undefined,
+    };
+  }
+
+  // Structured, count-verified result — callers (esp. the AI assistant)
+  // must report THESE numbers, never claim success beyond them.
+  async function runIngest(force = false) {
     const sources = db.prepare('SELECT * FROM ingest_sources WHERE enabled=1').all();
-    let summary = [];
+    const out = { configured: sources.length > 0, enabledSources: sources.length,
+      checkedFiles: 0, imported: 0, published: 0, results: {}, perSource: [] };
+    if (!sources.length) { out.note = NO_INGEST_AR; return out; }
     for (const s of sources) {
-      const due = !s.last_poll_at || (Date.now() - new Date(s.last_poll_at).getTime()) >= (s.poll_interval_min || 15) * 60000;
-      if (!due) continue;
+      const due = force || !s.last_poll_at ||
+        (Date.now() - new Date(s.last_poll_at).getTime()) >= (s.poll_interval_min || 15) * 60000;
+      if (!due) { out.perSource.push({ name: s.name, kind: s.kind, skippedNotDue: true, checked: 0 }); continue; }
       try {
         const r = await pollSource(s);
         db.prepare('UPDATE ingest_sources SET last_poll_at=?, last_status=? WHERE id=?')
           .run(now(), `ok: checked ${r.checked} ${JSON.stringify(r.results || {})}`.slice(0, 300), s.id);
-        summary.push(`${s.name}: ${r.checked}`);
+        out.checkedFiles += r.checked || 0;
+        for (const [k, v] of Object.entries(r.results || {})) out.results[k] = (out.results[k] || 0) + v;
+        out.perSource.push({ name: s.name, kind: s.kind, checked: r.checked || 0, results: r.results || {} });
       } catch (e) {
         db.prepare('UPDATE ingest_sources SET last_poll_at=?, last_status=? WHERE id=?').run(now(), 'error: ' + e.message, s.id);
         log('ingest', false, `${s.name}: ${e.message}`);
-        summary.push(`${s.name}: ERROR ${e.message}`);
+        out.perSource.push({ name: s.name, kind: s.kind, checked: 0, error: e.message });
       }
     }
-    if (summary.length) log('ingest-run', true, summary.join(' | '));
-    return summary;
+    out.published = out.results.published || 0;
+    out.imported = out.published + (out.results.review || 0);
+    const ran = out.perSource.filter((s) => !s.skippedNotDue);
+    if (ran.length) log('ingest-run', true,
+      `checked ${out.checkedFiles} imported ${out.imported} ${JSON.stringify(out.results)}`);
+    return out;
   }
 
   // ---------- AniList airing sync ----------
@@ -451,11 +502,8 @@ module.exports = function createAutomation(ctx) {
       const a = requirePerm(req, res, 'settings'); if (!a) return true;
       let result;
       if (m[1] === 'anilist') result = await runAniListSync();
-      else if (m[1] === 'ingest') {
-        // force poll: clear last_poll_at so every enabled source is due
-        db.prepare('UPDATE ingest_sources SET last_poll_at=NULL').run();
-        result = { summary: await runIngest() };
-      } else result = runScheduledPublish();
+      else if (m[1] === 'ingest') result = await runIngest(true); // manual = force poll
+      else result = runScheduledPublish();
       audit(a, 'automation.run', m[1], 'ok', req.socket.remoteAddress);
       send(res, 200, { ok: true, result }); return true;
     }
@@ -506,5 +554,5 @@ module.exports = function createAutomation(ctx) {
     return false;
   }
 
-  return { handlePublic, handleAdmin, startScheduler, runAniListSync, runIngest, runScheduledPublish, ingestFile, parseFileName };
+  return { handlePublic, handleAdmin, startScheduler, runAniListSync, runIngest, runScheduledPublish, ingestFile, parseFileName, ingestStatus, NO_INGEST_AR };
 };
