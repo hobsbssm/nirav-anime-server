@@ -1,0 +1,81 @@
+'use strict';
+/* Web upload center: /admin page, logo, licensed-content notice, and the
+   organize flow the page drives (anime -> episode -> upload -> source). */
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nirav-webadmin-'));
+process.env.DATA_DIR = tmp;
+process.env.PORT = '0';
+const { server } = require('../src/server');
+
+let base, passed = 0, failed = 0;
+function check(name, cond, extra) {
+  if (cond) { passed++; console.log('PASS', name); }
+  else { failed++; console.log('FAIL', name, extra || ''); }
+}
+async function call(method, p, body, token, raw) {
+  const r = await fetch(base + p, { method,
+    headers: { ...(raw ? {} : { 'Content-Type': 'application/json' }),
+      ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+    body: body === undefined ? undefined : (raw ? body : JSON.stringify(body)) });
+  const text = await r.text();
+  let json = null; try { json = JSON.parse(text); } catch {}
+  return { status: r.status, json, text, headers: r.headers };
+}
+
+(async () => {
+  await new Promise((r) => server.listen(0, r));
+  base = `http://127.0.0.1:${server.address().port}`;
+
+  let r = await call('GET', '/admin');
+  check('/admin serves upload center', r.status === 200 &&
+    r.text.includes('مركز رفع نيراف أنمي'), r.status);
+  check('/admin is html', (r.headers.get('content-type') || '').includes('text/html'));
+  check('licensed-only notice present', r.text.includes('لا ترفع إلا المحتوى المرخّص'));
+  check('drag-drop zone present', r.text.includes('id="dropzone"') && r.text.includes('اسحب ملفات الحلقات'));
+  check('filename parser patterns present',
+    r.text.includes('S01E05') && r.text.includes('الحلقة') && r.text.includes('parseFileName'));
+  check('no pirate source references', !/gogoanime|animepahe|9anime|zoro\.|hianime/i.test(r.text));
+
+  r = await call('GET', '/admin/logo.png');
+  check('/admin/logo.png serves original logo', r.status === 200 &&
+    (r.headers.get('content-type') || '').includes('image/png'), r.status);
+
+  r = await call('GET', '/admin/../src/server.js');
+  check('path traversal blocked', r.status === 404, r.status);
+
+  // organize flow exactly as the page drives it
+  await call('POST', '/api/admin/setup',
+    { username: 'owner', email: 'o@example.com', password: 'test-password-123' });
+  r = await call('POST', '/api/admin/login', { username: 'owner', password: 'test-password-123' });
+  const token = r.json.token;
+  check('login for upload center', !!token);
+
+  r = await call('POST', '/api/admin/anime', { title_en: 'Licensed Show', status: 'ongoing' }, token);
+  const animeId = r.json.id;
+  check('auto-create anime', r.status === 201 && animeId > 0, r.text);
+
+  r = await call('POST', '/api/admin/episodes',
+    { anime_id: animeId, number: 5, title: 'الحلقة 5', state: 'published' }, token);
+  const epId = r.json.id;
+  check('create episode 5', r.status === 201 && epId > 0, r.text);
+
+  r = await call('POST', '/api/admin/upload?filename=' + encodeURIComponent('Licensed Show - 05.mp4'),
+    Buffer.from('fake-video-bytes'), token, true);
+  check('upload file', r.status === 201 && !!r.json.url, r.text);
+  const url = r.json.url;
+
+  r = await call('POST', '/api/admin/sources',
+    { episode_id: epId, server_name: 'NIRAV', url, kind: 'direct', quality: '720p' }, token);
+  check('attach source to episode', r.status === 201, r.text);
+
+  r = await call('GET', `/api/public/episodes/${epId}/sources`);
+  check('viewer sees organized episode source',
+    r.status === 200 && r.json.sources.length === 1 && r.json.sources[0].url === url, r.text);
+
+  console.log(`\nweb-admin: ${passed} passed, ${failed} failed`);
+  server.close();
+  process.exit(failed ? 1 : 0);
+})().catch((e) => { console.error(e); process.exit(1); });

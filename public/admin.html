@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>مركز رفع نيراف أنمي — NIRAV Anime Upload Center</title>
+<link rel="icon" href="/admin/logo.png">
+<style>
+:root{--red:#E11D48;--bg:#0B0B0F;--card:#1A1A1E;--card2:#141419;--text:#F5F5F5;--muted:#A1A1AA;--line:#2A2A32;--ok:#22C55E;--warn:#F59E0B;--bad:#EF4444}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:"Segoe UI",Tahoma,Arial,sans-serif}
+a{color:var(--red)}button{font-family:inherit;cursor:pointer}
+.wrap{max-width:1080px;margin:0 auto;padding:20px 16px 60px}
+header{display:flex;align-items:center;gap:14px;padding:14px 0}
+header img{width:64px;height:64px;border-radius:14px;object-fit:cover}
+header h1{margin:0;font-size:24px}header .sub{color:var(--muted);font-size:13px;margin-top:2px}
+.spacer{flex:1}
+.btn{background:var(--red);color:#fff;border:0;border-radius:10px;padding:11px 22px;font-size:15px;font-weight:700}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--text);font-weight:400}
+.btn.small{padding:6px 14px;font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px;margin:16px 0}
+input,select,textarea{background:var(--card2);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:11px 12px;font-size:15px;font-family:inherit;width:100%}
+label{display:block;color:var(--muted);font-size:13px;margin:12px 0 5px}
+.notice{background:#2A1218;border:1px solid var(--red);border-radius:12px;padding:13px 16px;font-size:14px;line-height:1.8}
+#dropzone{border:2.5px dashed #4B4B57;border-radius:20px;padding:56px 20px;text-align:center;background:var(--card2);transition:.15s;cursor:pointer}
+#dropzone.over{border-color:var(--red);background:#221016}
+#dropzone .big{font-size:26px;font-weight:800;margin:10px 0 6px}
+#dropzone .hint{color:var(--muted);font-size:14px;line-height:2}
+.opts{display:flex;gap:22px;flex-wrap:wrap;margin-top:16px;font-size:14px}
+.opts label{display:flex;align-items:center;gap:8px;margin:0;color:var(--text);cursor:pointer}
+.opts input{width:auto;accent-color:var(--red);transform:scale(1.25)}
+.stats{display:flex;gap:12px;flex-wrap:wrap}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 20px;text-align:center;min-width:110px}
+.stat b{display:block;font-size:22px;color:var(--red)}.stat span{color:var(--muted);font-size:12px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:9px 8px;border-bottom:1px solid var(--line);text-align:right;vertical-align:middle}
+th{color:var(--muted);font-weight:400;font-size:12px}
+td input,td select{padding:6px 8px;font-size:13px}
+.badge{display:inline-block;padding:2px 10px;border-radius:20px;font-size:12px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.badge.ok{color:var(--ok);border-color:var(--ok)}.badge.warn{color:var(--warn);border-color:var(--warn)}
+.badge.bad{color:var(--bad);border-color:var(--bad)}.badge.run{color:#fff;border-color:var(--red);background:var(--red)}
+.bar{height:7px;background:#26262E;border-radius:6px;overflow:hidden;min-width:90px}
+.bar i{display:block;height:100%;width:0;background:var(--red);transition:width .2s}
+.fname{max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:left}
+.err{color:var(--bad);font-size:13px;margin-top:8px;min-height:18px}
+.okmsg{color:var(--ok);font-size:13px;margin-top:8px}
+details.card summary{cursor:pointer;font-size:17px;font-weight:700}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:760px){.grid2{grid-template-columns:1fr}}
+.hidden{display:none!important}
+#loginView{max-width:420px;margin:6vh auto}
+#loginView .logo{display:block;width:150px;height:150px;object-fit:cover;border-radius:24px;margin:0 auto 8px}
+h2{margin:4px 0 14px;font-size:19px}
+.catitem{display:flex;justify-content:space-between;padding:9px 4px;border-bottom:1px solid var(--line);font-size:14px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<!-- ===== Login ===== -->
+<section id="loginView" class="hidden">
+  <img class="logo" src="/admin/logo.png" alt="NIRAV Anime">
+  <div class="card">
+    <h2 id="loginTitle" style="text-align:center">مركز رفع نيراف أنمي</h2>
+    <div id="setupFields" class="hidden">
+      <label>البريد الإلكتروني</label><input id="setupEmail" type="email" autocomplete="email">
+    </div>
+    <label>اسم المستخدم أو البريد</label><input id="loginUser" autocomplete="username">
+    <label>كلمة المرور</label><input id="loginPass" type="password" autocomplete="current-password">
+    <div class="err" id="loginErr"></div>
+    <button class="btn" id="loginBtn" style="width:100%">تسجيل الدخول</button>
+  </div>
+</section>
+
+<!-- ===== Upload center ===== -->
+<section id="mainView" class="hidden">
+  <header>
+    <img src="/admin/logo.png" alt="NIRAV Anime">
+    <div><h1>مركز رفع نيراف أنمي</h1><div class="sub">ارفع من حاسوبك، والموقع يرتّب كل ملف في مكانه تلقائيًا</div></div>
+    <div class="spacer"></div>
+    <span class="badge" id="whoami"></span>
+    <button class="btn ghost small" id="logoutBtn">تسجيل الخروج</button>
+  </header>
+
+  <div class="stats" id="stats"></div>
+
+  <div class="card">
+    <div class="notice">⚠️ <b>تنبيه الحقوق:</b> لا ترفع إلا المحتوى المرخّص لك أو الذي تملك حقوق توزيعه. رفع محتوى محمي بحقوق النشر دون ترخيص يعرّض حسابك والموقع للإغلاق والمطالبات القانونية.</div>
+    <div style="height:16px"></div>
+    <div id="dropzone">
+      <div style="font-size:52px">⬆️</div>
+      <div class="big">اسحب ملفات الحلقات هنا وأفلتها</div>
+      <div class="hint">أو اضغط للاختيار من حاسوبك — تقدر ترفع ملفات كثيرة مرة وحدة<br>
+      الصيغ: MP4 / MKV / WebM + ترجمة SRT / VTT<br>
+      سمِّ الملفات مثل: <span dir="ltr">Title - 05.mp4</span> أو <span dir="ltr">Title S01E05.mp4</span> أو «العنوان - الحلقة 5.mp4»<br>
+      والموقع يعرف الأنمي والموسم ورقم الحلقة ويرتّبها بنفسه</div>
+    </div>
+    <input type="file" id="fileInput" multiple class="hidden"
+      accept="video/*,.mp4,.mkv,.webm,.mov,.m4v,.srt,.vtt">
+    <div class="opts">
+      <label><input type="checkbox" id="optCreate" checked> إنشاء الأنمي تلقائيًا إذا ما كان موجودًا</label>
+      <label><input type="checkbox" id="optPublish" checked> نشر الحلقة مباشرة (بدونها تروح للمراجعة)</label>
+      <label><input type="checkbox" id="optAuto" checked> بدء الرفع تلقائيًا عند إضافة الملفات</label>
+    </div>
+    <div style="margin-top:18px;display:flex;gap:10px;flex-wrap:wrap">
+      <button class="btn" id="startBtn">بدء رفع الكل</button>
+      <button class="btn ghost" id="clearDoneBtn">مسح المكتملة</button>
+      <span class="okmsg" id="queueMsg"></span>
+    </div>
+  </div>
+
+  <div class="card hidden" id="queueCard">
+    <h2>قائمة الرفع والتنظيم</h2>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>الملف</th><th>الأنمي (قابل للتعديل)</th><th>الموسم</th><th>الحلقة</th><th>الحالة</th><th>التقدم</th><th></th></tr></thead>
+      <tbody id="queueBody"></tbody>
+    </table></div>
+    <p style="color:var(--muted);font-size:13px;line-height:1.9">الملفات اللي ما تعرّف عليها الموقع تبقى هنا بحالة «تحتاج مراجعة» — عدّل اسم الأنمي أو رقم الحلقة بنفسك ثم اضغط «رفع» بجانبها، أو اختر أنمي موجودًا من القائمة.</p>
+  </div>
+
+  <details class="card">
+    <summary>الكتالوج الحالي</summary>
+    <div style="height:12px"></div>
+    <input id="catSearch" placeholder="ابحث في الكتالوج…">
+    <div id="catList" style="margin-top:10px"></div>
+  </details>
+
+  <details class="card">
+    <summary>أدوات سريعة (إشعار للمستخدمين — الصلاة والصيانة)</summary>
+    <div class="grid2" style="margin-top:14px">
+      <div>
+        <h2>إرسال إشعار</h2>
+        <label>العنوان</label><input id="bcTitle">
+        <label>النص</label><textarea id="bcBody" rows="3"></textarea>
+        <div class="err" id="bcMsg"></div>
+        <button class="btn small" id="bcBtn">إرسال للجميع</button>
+      </div>
+      <div>
+        <h2>قفل الصلاة والصيانة</h2>
+        <div class="opts" style="flex-direction:column;gap:14px">
+          <label><input type="checkbox" id="prayerToggle"> قفل التطبيق وقت الصلاة</label>
+          <label><input type="checkbox" id="maintToggle"> وضع الصيانة (إغلاق التطبيق مؤقتًا)</label>
+        </div>
+        <div class="err" id="appStateMsg"></div>
+      </div>
+    </div>
+  </details>
+</section>
+</div>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem('nirav_admin_token') || '';
+let catalog = [];
+const queue = []; // {id,file,title,season,episode,quality,kind,status,progress,msg,animeId}
+let qSeq = 0, uploading = false;
+
+/* ---------- filename parsing (mirrors server automation patterns) ---------- */
+function parseFileName(name) {
+  const arabicDigits = (s) => s.replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+  const base = arabicDigits(name.replace(/\.[a-z0-9]{2,4}$/i, ''));
+  const quality = (/(2160|1080|720|480|360)p/i.exec(base) || [])[0] || null;
+  const clean = (t) => t.replace(/[._]+/g, ' ').replace(/\s+/g, ' ').replace(/[-–—]+$/, '').trim();
+  let m;
+  // Title S01E05
+  if ((m = /^(.*?)[ ._-]*s(\d{1,2})e(\d{1,4})\b/i.exec(base)))
+    return { title: clean(m[1]), season: parseInt(m[2], 10), episode: parseInt(m[3], 10), quality };
+  // Title - الحلقة 5 / Title episode 5 / Title ep05 / Title E05 / Title - 05
+  if ((m = /^(.*?)[ ._-]+(?:الحلقة|episode|ep|e)?[ ._-]*(\d{1,4})(?:[ ._-]|$)/i.exec(base + ' ')))
+    return { title: clean(m[1]), season: 1, episode: parseInt(m[2], 10), quality };
+  return null;
+}
+const normalize = (s) => String(s || '').toLowerCase().replace(/[._\-]+/g, ' ').replace(/\s+/g, ' ').trim()
+  .replace(/[ً-ٰٟ]/g, '');
+function matchCatalog(title, season) {
+  const wanted = season > 1 ? `${title} الموسم ${season}` : title;
+  const n = normalize(wanted), nBase = normalize(title);
+  return catalog.find((a) => [a.title_ar, a.title_en, a.title_jp, a.title_alt].some((t) => t && normalize(t) === n))
+    || (season === 1 ? catalog.find((a) => [a.title_ar, a.title_en].some((t) => t && (normalize(t).includes(nBase) || nBase.includes(normalize(t))))) : null)
+    || null;
+}
+
+/* ---------- API ---------- */
+async function api(method, path, body) {
+  const r = await fetch(path, { method,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body) });
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401) { logout(); throw new Error('انتهت الجلسة، سجّل دخولك من جديد'); }
+  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  return data;
+}
+function uploadFile(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/admin/upload?filename=' + encodeURIComponent(file.name));
+    xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(Math.round(e.loaded / e.total * 100)); };
+    xhr.onload = () => {
+      let data = {}; try { data = JSON.parse(xhr.responseText); } catch {}
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+      else reject(new Error(data.error || ('فشل الرفع HTTP ' + xhr.status)));
+    };
+    xhr.onerror = () => reject(new Error('انقطع الاتصال أثناء الرفع'));
+    xhr.send(file);
+  });
+}
+
+/* ---------- auth ---------- */
+let setupRequired = false;
+async function boot() {
+  if (token) {
+    try { const me = await api('GET', '/api/admin/me'); return enter(me); }
+    catch { token = ''; localStorage.removeItem('nirav_admin_token'); }
+  }
+  try {
+    const s = await (await fetch('/api/admin/setup-status')).json();
+    setupRequired = !!s.setupRequired;
+  } catch {}
+  $('setupFields').classList.toggle('hidden', !setupRequired);
+  $('loginTitle').textContent = setupRequired ? 'إعداد أول مرة — إنشاء حساب المدير' : 'مركز رفع نيراف أنمي';
+  $('loginBtn').textContent = setupRequired ? 'إنشاء الحساب والدخول' : 'تسجيل الدخول';
+  $('loginView').classList.remove('hidden');
+}
+$('loginBtn').onclick = async () => {
+  $('loginErr').textContent = '';
+  const username = $('loginUser').value.trim(), password = $('loginPass').value;
+  try {
+    if (setupRequired)
+      await api('POST', '/api/admin/setup', { username, email: $('setupEmail').value.trim(), password });
+    const r = await api('POST', '/api/admin/login', { username, password });
+    token = r.token; localStorage.setItem('nirav_admin_token', token);
+    enter(r.admin);
+  } catch (e) { $('loginErr').textContent = 'تعذّر الدخول: ' + e.message; }
+};
+$('loginPass').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('loginBtn').click(); });
+function logout() {
+  token = ''; localStorage.removeItem('nirav_admin_token');
+  $('mainView').classList.add('hidden'); boot();
+}
+$('logoutBtn').onclick = logout;
+
+async function enter(me) {
+  $('loginView').classList.add('hidden');
+  $('mainView').classList.remove('hidden');
+  $('whoami').textContent = me ? me.username : '';
+  await Promise.allSettled([loadStats(), loadCatalog(), loadAppState()]);
+}
+async function loadStats() {
+  try {
+    const d = await api('GET', '/api/admin/dashboard');
+    const items = [['الأنمي', d.totalAnime], ['الحلقات', d.totalEpisodes], ['المصادر', d.totalSources],
+      ['المستخدمون', d.totalUsers], ['المشاهدات', d.totalStreams]];
+    $('stats').innerHTML = items.map(([k, v]) =>
+      `<div class="stat"><b>${v ?? 0}</b><span>${k}</span></div>`).join('');
+  } catch {}
+}
+async function loadCatalog() {
+  const r = await api('GET', '/api/admin/anime?limit=500');
+  catalog = r.items || [];
+  renderCatalog('');
+}
+function renderCatalog(filter) {
+  const n = normalize(filter);
+  const rows = catalog.filter((a) => !n || normalize(a.title_ar || '').includes(n) || normalize(a.title_en || '').includes(n));
+  $('catList').innerHTML = rows.length ? rows.map((a) =>
+    `<div class="catitem"><span>${escapeHtml(a.title_ar || a.title_en || ('#' + a.id))}</span>
+     <span class="badge">${a.status || ''}</span></div>`).join('')
+    : '<p style="color:var(--muted)">الكتالوج فارغ بعد — ارفع أول حلقة وسيُنشأ الأنمي تلقائيًا.</p>';
+}
+$('catSearch').oninput = (e) => renderCatalog(e.target.value);
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/* ---------- queue ---------- */
+const dz = $('dropzone');
+dz.onclick = () => $('fileInput').click();
+['dragenter', 'dragover'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('over'); }));
+['dragleave', 'drop'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('over'); }));
+dz.addEventListener('drop', (e) => addFiles([...e.dataTransfer.files]));
+$('fileInput').onchange = (e) => { addFiles([...e.target.files]); e.target.value = ''; };
+
+function addFiles(files) {
+  for (const file of files) {
+    const parsed = parseFileName(file.name);
+    const isSub = /\.(srt|vtt)$/i.test(file.name);
+    const item = { id: ++qSeq, file, kind: isSub ? 'subtitle' : 'video',
+      title: parsed ? parsed.title : '', season: parsed ? parsed.season : 1,
+      episode: parsed ? parsed.episode : '', quality: parsed ? parsed.quality : null,
+      status: parsed && parsed.title ? 'ready' : 'review', progress: 0, msg: '' };
+    const hit = item.title ? matchCatalog(item.title, item.season) : null;
+    item.animeId = hit ? hit.id : null;
+    if (!hit && item.status === 'ready' && !$('optCreate').checked) item.status = 'review';
+    queue.push(item);
+  }
+  renderQueue();
+  if ($('optAuto').checked) startUploads();
+}
+const STATUS = { ready: ['جاهز', ''], review: ['تحتاج مراجعة', 'warn'], running: ['يُرفع الآن…', 'run'],
+  done: ['تم ✓', 'ok'], error: ['فشل', 'bad'] };
+function renderQueue() {
+  $('queueCard').classList.toggle('hidden', !queue.length);
+  $('queueBody').innerHTML = queue.map((it) => {
+    const [label, cls] = STATUS[it.status] || [it.status, ''];
+    const options = ['<option value="">— إنشاء/مطابقة بالاسم —</option>']
+      .concat(catalog.map((a) => `<option value="${a.id}" ${a.id === it.animeId ? 'selected' : ''}>${escapeHtml(a.title_ar || a.title_en || ('#' + a.id))}</option>`)).join('');
+    return `<tr>
+      <td class="fname" title="${escapeHtml(it.file.name)}">${escapeHtml(it.file.name)}<br>
+        <span class="badge">${it.kind === 'subtitle' ? 'ترجمة' : 'فيديو'} ${(it.file.size / 1048576).toFixed(1)}MB</span></td>
+      <td><input value="${escapeHtml(it.title)}" data-f="title" data-id="${it.id}" placeholder="اسم الأنمي">
+          <select data-f="animeId" data-id="${it.id}" style="margin-top:5px">${options}</select></td>
+      <td><input type="number" min="1" value="${it.season}" data-f="season" data-id="${it.id}" style="width:64px"></td>
+      <td><input type="number" min="0" value="${it.episode}" data-f="episode" data-id="${it.id}" style="width:74px"></td>
+      <td><span class="badge ${cls}">${label}</span>${it.msg ? `<div style="font-size:12px;color:var(--muted);margin-top:4px">${escapeHtml(it.msg)}</div>` : ''}</td>
+      <td><div class="bar"><i style="width:${it.progress}%"></i></div><span style="font-size:12px;color:var(--muted)">${it.progress}%</span></td>
+      <td style="white-space:nowrap">
+        ${it.status !== 'done' && it.status !== 'running' ? `<button class="btn small" data-act="one" data-id="${it.id}">رفع</button>` : ''}
+        ${it.status !== 'running' ? `<button class="btn ghost small" data-act="del" data-id="${it.id}">حذف</button>` : ''}
+      </td></tr>`;
+  }).join('');
+  document.querySelectorAll('#queueBody [data-f]').forEach((el) => {
+    el.onchange = () => {
+      const it = queue.find((x) => x.id === Number(el.dataset.id));
+      if (!it) return;
+      const f = el.dataset.f;
+      it[f] = f === 'title' ? el.value : (el.value === '' ? (f === 'animeId' ? null : '') : Number(el.value));
+      if (f === 'title' || f === 'season') {
+        const hit = it.title ? matchCatalog(it.title, it.season || 1) : null;
+        it.animeId = hit ? hit.id : null;
+      }
+      if (it.status === 'review' && it.title && it.episode !== '') it.status = 'ready';
+      renderQueue();
+    };
+  });
+  document.querySelectorAll('#queueBody [data-act]').forEach((el) => {
+    el.onclick = async () => {
+      const it = queue.find((x) => x.id === Number(el.dataset.id));
+      if (!it) return;
+      if (el.dataset.act === 'del') { queue.splice(queue.indexOf(it), 1); renderQueue(); }
+      else { await processItem(it); renderQueue(); }
+    };
+  });
+}
+$('clearDoneBtn').onclick = () => {
+  for (let i = queue.length - 1; i >= 0; i--) if (queue[i].status === 'done') queue.splice(i, 1);
+  renderQueue();
+};
+$('startBtn').onclick = startUploads;
+async function startUploads() {
+  if (uploading) return;
+  uploading = true;
+  for (const it of queue) if (it.status === 'ready' || it.status === 'error') await processItem(it);
+  uploading = false;
+  const done = queue.filter((x) => x.status === 'done').length;
+  const review = queue.filter((x) => x.status === 'review').length;
+  $('queueMsg').textContent = done ? `اكتمل رفع ${done} ملف ✓` + (review ? ` — وبقي ${review} يحتاج مراجعة` : '') : '';
+  loadStats();
+}
+
+/* Organize one file: match/create anime -> find/create episode ->
+   upload file -> attach as source (or subtitle). Existing APIs only. */
+async function processItem(it) {
+  if (!it.title && !it.animeId) { it.status = 'review'; it.msg = 'اكتب اسم الأنمي أولًا'; renderQueue(); return; }
+  if (it.episode === '' || it.episode === null) { it.status = 'review'; it.msg = 'اكتب رقم الحلقة أولًا'; renderQueue(); return; }
+  it.status = 'running'; it.progress = 0; it.msg = 'جارٍ التنظيم…'; renderQueue();
+  try {
+    // 1) anime: chosen, matched, or auto-created (season > 1 = its own entry)
+    let animeId = it.animeId;
+    if (!animeId) {
+      const hit = matchCatalog(it.title, it.season || 1);
+      if (hit) animeId = hit.id;
+      else if ($('optCreate').checked) {
+        const isArabic = /[\u0600-\u06FF]/.test(it.title);
+        const name = it.season > 1 ? `${it.title} - الموسم ${it.season}` : it.title;
+        const created = await api('POST', '/api/admin/anime',
+          isArabic ? { title_ar: name, status: 'ongoing' } : { title_en: name, status: 'ongoing' });
+        animeId = created.id;
+        catalog.push(created); renderCatalog($('catSearch').value);
+        it.msg = 'أُنشئ الأنمي في الكتالوج';
+      } else { it.status = 'review'; it.msg = 'الأنمي غير موجود — فعّل الإنشاء التلقائي أو اختره من القائمة'; renderQueue(); return; }
+    }
+    it.animeId = animeId;
+    // 2) episode: reuse existing number or create
+    const eps = await api('GET', `/api/admin/episodes?anime_id=${animeId}&limit=500`);
+    let ep = (eps.items || []).find((e) => Number(e.number) === Number(it.episode));
+    if (!ep) {
+      ep = await api('POST', '/api/admin/episodes', { anime_id: animeId, number: Number(it.episode),
+        title: it.season > 1 ? `الموسم ${it.season} - الحلقة ${it.episode}` : `الحلقة ${it.episode}`,
+        state: $('optPublish').checked ? 'published' : 'review' });
+    } else if (ep.state === 'pending_source' && $('optPublish').checked) {
+      await api('PUT', `/api/admin/episodes/${ep.id}`, { state: 'published' });
+    }
+    // 3) upload the file itself (progress bar)
+    it.msg = 'جارٍ رفع الملف…'; renderQueue();
+    const up = await uploadFile(it.file, (pct) => { it.progress = pct; renderQueue(); });
+    // 4) attach to the episode
+    if (it.kind === 'subtitle') {
+      await api('POST', '/api/admin/subtitles', { episode_id: ep.id, language: 'ar',
+        format: /\.vtt$/i.test(it.file.name) ? 'vtt' : 'srt', url: up.url });
+      it.msg = `رُبطت الترجمة بالحلقة ${it.episode} ✓`;
+    } else {
+      await api('POST', '/api/admin/sources', { episode_id: ep.id, server_name: 'NIRAV', url: up.url,
+        kind: /\.m3u8$/i.test(it.file.name) ? 'hls' : 'direct', quality: it.quality || '720p' });
+      it.msg = `في مكانها: الحلقة ${it.episode}${it.season > 1 ? ' — الموسم ' + it.season : ''} ✓`;
+    }
+    it.progress = 100; it.status = 'done';
+  } catch (e) {
+    it.status = 'error'; it.msg = e.message;
+  }
+  renderQueue();
+}
+
+/* ---------- quick tools ---------- */
+$('bcBtn').onclick = async () => {
+  $('bcMsg').textContent = '';
+  try {
+    await api('POST', '/api/admin/notifications/broadcast',
+      { title: $('bcTitle').value.trim(), body: $('bcBody').value.trim(), audience: 'all' });
+    $('bcMsg').style.color = 'var(--ok)'; $('bcMsg').textContent = 'أُرسل الإشعار ✓';
+    $('bcTitle').value = ''; $('bcBody').value = '';
+  } catch (e) { $('bcMsg').style.color = ''; $('bcMsg').textContent = e.message; }
+};
+let appState = null;
+async function loadAppState() {
+  try {
+    appState = await api('GET', '/api/admin/app-state-settings');
+    $('prayerToggle').checked = !!(appState.prayerLock && appState.prayerLock.enabled);
+    $('maintToggle').checked = !!(appState.maintenance && appState.maintenance.enabled);
+  } catch {}
+}
+async function saveAppState() {
+  $('appStateMsg').textContent = '';
+  try {
+    await api('PUT', '/api/admin/app-state-settings', {
+      prayerLock: { ...(appState ? appState.prayerLock : {}), enabled: $('prayerToggle').checked },
+      maintenance: { ...(appState ? appState.maintenance : {}), enabled: $('maintToggle').checked } });
+    $('appStateMsg').style.color = 'var(--ok)'; $('appStateMsg').textContent = 'حُفظ ✓';
+    loadAppState();
+  } catch (e) { $('appStateMsg').style.color = ''; $('appStateMsg').textContent = e.message; }
+}
+$('prayerToggle').onchange = saveAppState;
+$('maintToggle').onchange = saveAppState;
+
+boot();
+</script>
+</body>
+</html>

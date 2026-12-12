@@ -430,6 +430,16 @@ const server = http.createServer(async (req, res) => {
           devices: db.prepare('SELECT COUNT(*) c FROM devices').get().c } });
     }
 
+    // ---- web upload center (static, same server, no extra hosting) ----
+    if (req.method === 'GET' && (p === '/admin' || p === '/admin.html' || p === '/admin/logo.png')) {
+      const isLogo = p === '/admin/logo.png';
+      const file = path.join(__dirname, '..', 'public', isLogo ? 'logo.png' : 'admin.html');
+      if (!fs.existsSync(file)) return err(res, 404, 'not found');
+      res.writeHead(200, { 'Content-Type': isLogo ? 'image/png' : 'text/html; charset=utf-8',
+        'Cache-Control': isLogo ? 'public, max-age=86400' : 'no-cache' });
+      return fs.createReadStream(file).pipe(res);
+    }
+
     // ---- media files (uploaded owner files, Range streaming) ----
     if (p.startsWith('/media/') && req.method === 'GET') {
       const name = path.basename(decodeURIComponent(p.slice(7)));
