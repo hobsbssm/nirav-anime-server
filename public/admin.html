@@ -51,6 +51,15 @@ details.card summary{cursor:pointer;font-size:17px;font-weight:700}
 #loginView .logo{display:block;width:150px;height:150px;object-fit:cover;border-radius:24px;margin:0 auto 8px}
 h2{margin:4px 0 14px;font-size:19px}
 .catitem{display:flex;justify-content:space-between;padding:9px 4px;border-bottom:1px solid var(--line);font-size:14px}
+.batch{border:1.5px solid var(--line);border-radius:16px;padding:18px;margin-top:18px;background:var(--card2)}
+.batch.alert{border-color:var(--red);background:#221016;box-shadow:0 0 0 3px rgba(225,29,72,.18)}
+.batch h2{margin:0 0 4px;font-size:20px}
+.batch .hint2{color:var(--muted);font-size:13.5px;line-height:1.9;margin:0}
+.batch .grid3{display:grid;grid-template-columns:1.4fr 1.4fr .55fr;gap:14px}@media(max-width:760px){.batch .grid3{grid-template-columns:1fr}}
+.scope{display:flex;gap:20px;flex-wrap:wrap;margin-top:14px;font-size:14px}
+.scope label{display:flex;align-items:center;gap:8px;margin:0;color:var(--text);cursor:pointer}
+.scope input{width:auto;accent-color:var(--red);transform:scale(1.25)}
+td input[type=checkbox],th input[type=checkbox]{width:auto;accent-color:var(--red);transform:scale(1.3);cursor:pointer}
 </style>
 </head>
 <body>
@@ -92,10 +101,45 @@ h2{margin:4px 0 14px;font-size:19px}
       <div class="hint">أو اضغط للاختيار من حاسوبك — تقدر ترفع ملفات كثيرة مرة وحدة<br>
       الصيغ: MP4 / MKV / WebM + ترجمة SRT / VTT<br>
       سمِّ الملفات مثل: <span dir="ltr">Title - 05.mp4</span> أو <span dir="ltr">Title S01E05.mp4</span> أو «العنوان - الحلقة 5.mp4»<br>
-      والموقع يعرف الأنمي والموسم ورقم الحلقة ويرتّبها بنفسه</div>
+      والموقع يعرف الأنمي والموسم ورقم الحلقة ويرتّبها بنفسه<br>
+      ملفاتك مرقّمة بس مثل <span dir="ltr">01.mkv</span> و<span dir="ltr">02.mkv</span>؟ اختر الأنمي مرة وحدة تحت 👇 وينطبق عليها كلها</div>
     </div>
     <input type="file" id="fileInput" multiple class="hidden"
       accept="video/*,.mp4,.mkv,.webm,.mov,.m4v,.srt,.vtt">
+
+    <!-- ===== Batch assignment: numbered-only files (01.mkv, 02.mkv…) ===== -->
+    <div class="batch" id="batchPanel">
+      <h2>اختر الأنمي لهذه الملفات</h2>
+      <p class="hint2" id="batchHint">إذا كانت ملفاتك مرقّمة فقط بدون اسم الأنمي، اختر الأنمي هنا مرة واحدة
+        وسيُطبَّق على الملفات كلها — ورقم الحلقة يأتي من رقم الملف نفسه
+        (<span dir="ltr">01.mkv</span> ← الحلقة 1). تقدر تختار قبل إضافة الملفات أو بعدها،
+        وتقدر تعدّل أي ملف لوحده من القائمة تحت.</p>
+      <div class="grid3">
+        <div>
+          <label>ابحث واختر أنمي موجودًا في الكتالوج</label>
+          <input id="batchSearch" placeholder="ابحث بالاسم…">
+          <select id="batchAnime" style="margin-top:8px"><option value="">— اختر من الكتالوج —</option></select>
+        </div>
+        <div>
+          <label>أو أنشئ أنمي جديدًا بالاسم</label>
+          <input id="batchNewTitle" placeholder="اسم الأنمي الجديد">
+          <p class="hint2">اتركه فاضيًا إذا اخترت من الكتالوج.</p>
+        </div>
+        <div>
+          <label>الموسم</label>
+          <input id="batchSeason" type="number" min="1" value="1">
+        </div>
+      </div>
+      <div class="scope" role="radiogroup" aria-label="نطاق التطبيق">
+        <label><input type="radio" name="batchScope" value="untitled" checked> الملفات بدون اسم فقط</label>
+        <label><input type="radio" name="batchScope" value="all"> كل ملفات القائمة</label>
+        <label><input type="radio" name="batchScope" value="selected"> الملفات المحددة بعلامة ✓ فقط</label>
+      </div>
+      <div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="btn" id="batchApplyBtn">تطبيق على الملفات</button>
+        <span class="okmsg" id="batchMsg"></span>
+      </div>
+    </div>
     <div class="opts">
       <label><input type="checkbox" id="optCreate" checked> إنشاء الأنمي تلقائيًا إذا ما كان موجودًا</label>
       <label><input type="checkbox" id="optPublish" checked> نشر الحلقة مباشرة (بدونها تروح للمراجعة)</label>
@@ -111,7 +155,7 @@ h2{margin:4px 0 14px;font-size:19px}
   <div class="card hidden" id="queueCard">
     <h2>قائمة الرفع والتنظيم</h2>
     <div style="overflow-x:auto"><table>
-      <thead><tr><th>الملف</th><th>الأنمي (قابل للتعديل)</th><th>الموسم</th><th>الحلقة</th><th>الحالة</th><th>التقدم</th><th></th></tr></thead>
+      <thead><tr><th><input type="checkbox" id="selectAll" title="تحديد الكل"></th><th>الملف</th><th>الأنمي (قابل للتعديل)</th><th>الموسم</th><th>الحلقة</th><th>الحالة</th><th>التقدم</th><th></th></tr></thead>
       <tbody id="queueBody"></tbody>
     </table></div>
     <p style="color:var(--muted);font-size:13px;line-height:1.9">الملفات اللي ما تعرّف عليها الموقع تبقى هنا بحالة «تحتاج مراجعة» — عدّل اسم الأنمي أو رقم الحلقة بنفسك ثم اضغط «رفع» بجانبها، أو اختر أنمي موجودًا من القائمة.</p>
@@ -190,8 +234,12 @@ function parseFileName(name) {
   if ((m = /^(.*?)[ ._-]*s(\d{1,2})e(\d{1,4})\b/i.exec(base)))
     return { title: clean(m[1]), season: parseInt(m[2], 10), episode: parseInt(m[3], 10), quality };
   // Title - الحلقة 5 / Title episode 5 / Title ep05 / Title E05 / Title - 05
-  if ((m = /^(.*?)[ ._-]+(?:الحلقة|episode|ep|e)?[ ._-]*(\d{1,4})(?:[ ._-]|$)/i.exec(base + ' ')))
+  if ((m = /^(.*?)[ ._-]+(?:الحلقة|episode|ep|e)?[ ._-]*(\d{1,4})(?:[ ._-]|$)/i.exec(base + ' ')) &&
+      clean(m[1]) && !/^(الحلقة|episode|ep|e)$/i.test(clean(m[1])))
     return { title: clean(m[1]), season: 1, episode: parseInt(m[2], 10), quality };
+  // Numbered only: 01 / 1 / ep05 / الحلقة 5 — episode known, anime chosen in batch panel
+  if ((m = /^(?:الحلقة|episode|ep|e)?[ ._-]*(\d{1,4})$/i.exec(base.trim())))
+    return { title: '', season: 1, episode: parseInt(m[1], 10), quality, numberedOnly: true };
   return null;
 }
 const normalize = (s) => String(s || '').toLowerCase().replace(/[._\-]+/g, ' ').replace(/\s+/g, ' ').trim()
@@ -283,6 +331,7 @@ async function loadCatalog() {
   const r = await api('GET', '/api/admin/anime?limit=500');
   catalog = r.items || [];
   renderCatalog('');
+  renderBatchOptions();
 }
 function renderCatalog(filter) {
   const n = normalize(filter);
@@ -428,6 +477,84 @@ $('skipAddBtn').onclick = async () => {
 const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+/* ---------- batch assignment (numbered-only files: 01.mkv, 02.mkv…) ---------- */
+// Preset chosen before adding files: auto-applied to new title-less files.
+let batchPreset = null; // {animeId, title, season}
+function renderBatchOptions() {
+  const sel = $('batchAnime');
+  const keep = sel.value;
+  const n = normalize($('batchSearch').value);
+  const rows = catalog.filter((a) => !n ||
+    normalize(a.title_ar || '').includes(n) || normalize(a.title_en || '').includes(n));
+  sel.innerHTML = '<option value="">— اختر من الكتالوج —</option>' + rows.map((a) =>
+    `<option value="${a.id}">${escapeHtml(a.title_ar || a.title_en || ('#' + a.id))}</option>`).join('');
+  if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
+}
+$('batchSearch').oninput = renderBatchOptions;
+$('batchAnime').onchange = () => { if ($('batchAnime').value) $('batchNewTitle').value = ''; };
+$('batchNewTitle').oninput = () => { if ($('batchNewTitle').value.trim()) $('batchAnime').value = ''; };
+
+async function resolveBatchAnime() {
+  const season = Math.max(1, parseInt($('batchSeason').value, 10) || 1);
+  const newTitle = $('batchNewTitle').value.trim();
+  if (newTitle) {
+    const hit = matchCatalog(newTitle, season);
+    if (hit) return { animeId: hit.id, title: newTitle, season };
+    const isArabic = /[\u0600-\u06FF]/.test(newTitle);
+    const name = season > 1 ? `${newTitle} - الموسم ${season}` : newTitle;
+    const created = await api('POST', '/api/admin/anime',
+      isArabic ? { title_ar: name, status: 'ongoing' } : { title_en: name, status: 'ongoing' });
+    catalog.push(created);
+    renderCatalog($('catSearch').value);
+    renderBatchOptions();
+    $('batchAnime').value = String(created.id);
+    $('batchNewTitle').value = '';
+    return { animeId: created.id, title: newTitle, season };
+  }
+  const id = Number($('batchAnime').value);
+  const hit = catalog.find((a) => a.id === id);
+  if (!hit) return null;
+  return { animeId: hit.id, title: hit.title_ar || hit.title_en || '', season };
+}
+$('batchApplyBtn').onclick = async () => {
+  const msg = $('batchMsg');
+  msg.style.color = ''; msg.textContent = '';
+  let preset;
+  try { preset = await resolveBatchAnime(); }
+  catch (e) { msg.style.color = 'var(--bad)'; msg.textContent = 'تعذّر إنشاء الأنمي: ' + e.message; return; }
+  if (!preset) {
+    msg.style.color = 'var(--bad)';
+    msg.textContent = 'اختر أنمي من الكتالوج أو اكتب اسم أنمي جديد أولًا.';
+    $('batchPanel').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
+  batchPreset = preset; // also covers files added later
+  const scope = document.querySelector('input[name="batchScope"]:checked').value;
+  const targets = queue.filter((it) => it.status !== 'done' && it.status !== 'running' && (
+    scope === 'all' ? true :
+    scope === 'selected' ? it.selected :
+    !it.title && !it.animeId));
+  for (const it of targets) {
+    it.title = preset.title; it.animeId = preset.animeId; it.season = preset.season;
+    if (it.episode !== '' && it.episode !== null) { it.status = 'ready'; it.msg = 'عُيّن الأنمي ✓'; }
+  }
+  renderQueue();
+  msg.style.color = 'var(--ok)';
+  msg.textContent = targets.length
+    ? `طُبّق «${preset.title}» على ${targets.length} ملف ✓`
+    : `حُفظ الاختيار «${preset.title}» — أضف الملفات وستأخذه تلقائيًا ✓`;
+  if (targets.length && $('optAuto').checked) startUploads();
+};
+function refreshBatchAlert() {
+  const pending = queue.filter((it) =>
+    it.status !== 'done' && it.status !== 'running' && !it.title && !it.animeId);
+  $('batchPanel').classList.toggle('alert', pending.length > 0);
+  if (pending.length)
+    $('batchHint').innerHTML = `⚠️ عندك <b>${pending.length}</b> ملف مرقّم بدون اسم أنمي — ` +
+      'اختر الأنمي هنا واضغط «تطبيق على الملفات» وينطبق عليها كلها دفعة واحدة، ' +
+      'ورقم الحلقة من رقم الملف نفسه.';
+}
+
 /* ---------- queue ---------- */
 const dz = $('dropzone');
 dz.onclick = () => $('fileInput').click();
@@ -440,12 +567,18 @@ function addFiles(files) {
   for (const file of files) {
     const parsed = parseFileName(file.name);
     const isSub = /\.(srt|vtt)$/i.test(file.name);
-    const item = { id: ++qSeq, file, kind: isSub ? 'subtitle' : 'video',
+    const item = { id: ++qSeq, file, kind: isSub ? 'subtitle' : 'video', selected: false,
       title: parsed ? parsed.title : '', season: parsed ? parsed.season : 1,
       episode: parsed ? parsed.episode : '', quality: parsed ? parsed.quality : null,
       status: parsed && parsed.title ? 'ready' : 'review', progress: 0, msg: '' };
     const hit = item.title ? matchCatalog(item.title, item.season) : null;
     item.animeId = hit ? hit.id : null;
+    // Anime chosen in the batch panel before adding files covers numbered-only ones.
+    if (!item.title && batchPreset) {
+      item.title = batchPreset.title; item.animeId = batchPreset.animeId;
+      item.season = batchPreset.season;
+      if (item.episode !== '') { item.status = 'ready'; item.msg = 'عُيّن الأنمي ✓'; }
+    }
     if (!hit && item.status === 'ready' && !$('optCreate').checked) item.status = 'review';
     queue.push(item);
   }
@@ -461,6 +594,8 @@ function renderQueue() {
     const options = ['<option value="">— إنشاء/مطابقة بالاسم —</option>']
       .concat(catalog.map((a) => `<option value="${a.id}" ${a.id === it.animeId ? 'selected' : ''}>${escapeHtml(a.title_ar || a.title_en || ('#' + a.id))}</option>`)).join('');
     return `<tr>
+      <td><input type="checkbox" data-sel="${it.id}" ${it.selected ? 'checked' : ''}
+        title="تحديد هذا الملف للتطبيق الجماعي"></td>
       <td class="fname" title="${escapeHtml(it.file.name)}">${escapeHtml(it.file.name)}<br>
         <span class="badge">${it.kind === 'subtitle' ? 'ترجمة' : 'فيديو'} ${(it.file.size / 1048576).toFixed(1)}MB</span></td>
       <td><input value="${escapeHtml(it.title)}" data-f="title" data-id="${it.id}" placeholder="اسم الأنمي">
@@ -488,6 +623,16 @@ function renderQueue() {
       renderQueue();
     };
   });
+  document.querySelectorAll('#queueBody [data-sel]').forEach((el) => {
+    el.onchange = () => {
+      const it = queue.find((x) => x.id === Number(el.dataset.sel));
+      if (it) it.selected = el.checked;
+    };
+  });
+  const selAll = $('selectAll');
+  selAll.checked = queue.length > 0 && queue.every((x) => x.selected);
+  selAll.onchange = () => { queue.forEach((x) => { x.selected = selAll.checked; }); renderQueue(); };
+  refreshBatchAlert();
   document.querySelectorAll('#queueBody [data-act]').forEach((el) => {
     el.onclick = async () => {
       const it = queue.find((x) => x.id === Number(el.dataset.id));
