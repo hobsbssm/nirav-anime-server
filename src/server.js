@@ -219,6 +219,8 @@ function requirePerm(req, res, perm) {
 const automation = require('./automation')({ db, now, getSetting, audit, UPLOAD_DIR, PUBLIC_BASE_URL, send, err, readJson, requirePerm, verifyJwt });
 // AI assistant («مساعد نيراف الذكي») — purely additive, automation untouched.
 const ai = require('./ai')({ db, now, audit, send, err, readJson, requirePerm, can, dashboardData, automation, getSetting });
+// Prayer-time lock + maintenance mode (viewer app-state) — additive.
+const appstate = require('./appstate')({ db, getSetting, audit, send, err, readJson, requirePerm });
 
 // ---------- employee WhatsApp welcome ----------
 function normalizeMobile(mobile) {
@@ -437,6 +439,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ================= PUBLIC API (viewer app) =================
+    if (await appstate.handlePublic(req, res, p)) return;
     if (await automation.handlePublic(req, res, p, q)) return;
     if (p === '/api/public/homepage' && req.method === 'GET') {
       const sections = db.prepare('SELECT * FROM homepage_sections WHERE visible=1 ORDER BY sort_order').all();
@@ -592,6 +595,7 @@ const server = http.createServer(async (req, res) => {
       if (meAdmin && meAdmin.must_change_password === 1 &&
           !['/api/admin/me', '/api/admin/change-password', '/api/admin/logout-all'].includes(p))
         return err(res, 403, 'must_change_password');
+      if (await appstate.handleAdmin(req, res, p)) return;
       if (await ai.handleAdmin(req, res, p, q)) return;
       if (await automation.handleAdmin(req, res, p, q)) return;
       if (p === '/api/admin/me' && req.method === 'GET') {
@@ -674,6 +678,7 @@ const server = http.createServer(async (req, res) => {
           'default_quality', 'download_qualities', 'max_concurrent_downloads', 'announcement_banner'];
         for (const k of allowed) if (b[k] !== undefined)
           db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(b[k]));
+        if (b.maintenance_mode !== undefined) appstate.syncLegacyMaintenance(String(b.maintenance_mode));
         audit(a, 'settings.update', Object.keys(b).join(','), 'ok', ip);
         return send(res, 200, { ok: true });
       }
@@ -954,4 +959,4 @@ if (require.main === module) {
     automation.startScheduler();
   });
 }
-module.exports = { server, db, automation, ai };
+module.exports = { server, db, automation, ai, appstate };
