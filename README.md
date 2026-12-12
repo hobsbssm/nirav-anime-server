@@ -10,6 +10,7 @@ cd server
 node src/server.js          # listens on PORT (default 3000)
 node test/smoke.js          # API smoke tests
 node test/automation.js     # automation tests
+node test/content-protection.js  # skip segments + adult/flagged
 ```
 
 ## First-run setup (owner)
@@ -145,3 +146,20 @@ has ~190 synchronous `db.prepare` call sites and zero dependencies;
 a Postgres driver is async-only, so migration = full storage-layer
 rewrite. Snapshot/restore gives the same durability outcome now;
 revisit Postgres if write volume/concurrency ever demands it.
+
+## Content protection (always on)
+Sexual/immoral scenes are cut for **every** viewer (even 18+); there is no
+disable toggle and whole titles are never blocked. Per episode:
+`episodes.is_flagged` (admin: «حلقة فيها مشهد مخلّ» in the web upload
+center catalog, or `is_flagged`/`isFlagged` on episode create/update) plus
+rows in `episode_skip_segments` (`start_sec`, `end_sec`, `type`
+adult|immoral|other, `label`) managed via
+`GET/POST/DELETE /api/admin/episodes/:id/skip-segments` (perm `episodes`,
+audit-logged). Flagged episode **with** segments plays with those ranges
+auto-skipped; flagged with **no** segments is blocked by the viewer (that
+episode only). `anime.is_adult` is a title-level signal only — flagged
+titles stay visible. Public payloads carry `isAdult`, `isFlagged` and
+`skipSegments:[{id,episodeId,startSec,endSec,type,label}]` (see
+`../docs/API.md`). Schema changes are additive (`CREATE TABLE IF NOT
+EXISTS` + guarded `ALTER TABLE`), so a restored backup snapshot gains them
+on next boot.

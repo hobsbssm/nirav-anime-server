@@ -33,14 +33,14 @@ CREATE TABLE IF NOT EXISTS anime(
   synopsis TEXT, year INTEGER, season TEXT, type TEXT DEFAULT 'TV', genres TEXT DEFAULT '[]',
   studio TEXT, rating REAL, episode_count INTEGER, status TEXT DEFAULT 'ongoing',
   poster_url TEXT, banner_url TEXT, featured INTEGER DEFAULT 0, rank INTEGER DEFAULT 0,
-  visible INTEGER DEFAULT 1, downloads_enabled INTEGER DEFAULT 1, deleted_at TEXT,
+  visible INTEGER DEFAULT 1, downloads_enabled INTEGER DEFAULT 1, is_adult INTEGER DEFAULT 0, deleted_at TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS episodes(
   id INTEGER PRIMARY KEY AUTOINCREMENT, anime_id INTEGER NOT NULL REFERENCES anime(id),
   number REAL NOT NULL, title TEXT, release_date TEXT, duration_min INTEGER, thumbnail_url TEXT,
   op_start INTEGER, op_end INTEGER, ed_start INTEGER, ed_end INTEGER,
   state TEXT DEFAULT 'published', scheduled_at TEXT, special INTEGER DEFAULT 0,
-  downloads_enabled INTEGER DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+  downloads_enabled INTEGER DEFAULT 1, is_flagged INTEGER DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sources(
   id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER NOT NULL REFERENCES episodes(id),
   server_name TEXT NOT NULL, url TEXT NOT NULL, kind TEXT DEFAULT 'direct', quality TEXT DEFAULT '720p',
@@ -85,6 +85,12 @@ CREATE TABLE IF NOT EXISTS devices(
   device_id TEXT PRIMARY KEY, fcm_token TEXT, platform TEXT DEFAULT 'android',
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_devices_fcm_token ON devices(fcm_token);
+CREATE TABLE IF NOT EXISTS episode_skip_segments(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  start_sec REAL NOT NULL, end_sec REAL NOT NULL,
+  type TEXT NOT NULL DEFAULT 'adult', label TEXT, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_skip_segments_episode ON episode_skip_segments(episode_id, start_sec);
 `);
 
 // employee records migration (additive): full name, mobile, granular permissions
@@ -93,6 +99,15 @@ CREATE INDEX IF NOT EXISTS idx_devices_fcm_token ON devices(fcm_token);
   if (!cols.includes('full_name')) db.exec('ALTER TABLE admins ADD COLUMN full_name TEXT');
   if (!cols.includes('mobile')) db.exec('ALTER TABLE admins ADD COLUMN mobile TEXT');
   if (!cols.includes('permissions')) db.exec('ALTER TABLE admins ADD COLUMN permissions TEXT');
+}
+// content-protection migration (additive): adult flag on anime for
+// existing/restored DBs (skip-segments table is CREATE IF NOT EXISTS above,
+// so a B2 snapshot restore simply gains both on next boot).
+{
+  const cols = db.prepare('PRAGMA table_info(anime)').all().map((c) => c.name);
+  if (!cols.includes('is_adult')) db.exec('ALTER TABLE anime ADD COLUMN is_adult INTEGER DEFAULT 0');
+  const epCols = db.prepare('PRAGMA table_info(episodes)').all().map((c) => c.name);
+  if (!epCols.includes('is_flagged')) db.exec('ALTER TABLE episodes ADD COLUMN is_flagged INTEGER DEFAULT 0');
 }
 // google sign-in migration (additive): stable Google subject id per viewer
 {
@@ -196,7 +211,32 @@ function getSetting(key, def) {
   const r = db.prepare('SELECT value FROM settings WHERE key=?').get(key);
   return r ? r.value : def;
 }
-function publicAnime(a) { return { ...a, genres: safeJson(a.genres, []) }; }
+function publicAnime(a) {
+  return { ...a, genres: safeJson(a.genres, []), is_adult: a.is_adult ? 1 : 0, isAdult: !!a.is_adult };
+}
+
+// ---------- content protection: episode skip segments ----------
+// Viewer auto-skips [startSec,endSec] during playback (adult/immoral scenes).
+const SKIP_SEGMENT_TYPES = ['adult', 'immoral', 'other'];
+const segmentView = (r) => ({ id: r.id, episodeId: r.episode_id,
+  startSec: r.start_sec, endSec: r.end_sec, type: r.type, label: r.label || null });
+function skipSegmentsFor(episodeId) {
+  return db.prepare('SELECT * FROM episode_skip_segments WHERE episode_id=? ORDER BY start_sec, id')
+    .all(episodeId).map(segmentView);
+}
+function skipSegmentsByEpisode(episodeIds) {
+  const map = new Map(episodeIds.map((id) => [id, []]));
+  if (!episodeIds.length) return map;
+  const rows = db.prepare(`SELECT * FROM episode_skip_segments
+    WHERE episode_id IN (${episodeIds.map(() => '?').join(',')}) ORDER BY start_sec, id`).all(...episodeIds);
+  for (const r of rows) if (map.has(r.episode_id)) map.get(r.episode_id).push(segmentView(r));
+  return map;
+}
+// Episode-level flag: flagged + segments = play with auto-skip (cut);
+// flagged + NO segments = viewer blocks that episode only. Protection is
+// always on for everyone; there is no disable toggle.
+const episodeView = (ep) => ({ ...ep, is_flagged: ep.is_flagged ? 1 : 0, isFlagged: !!ep.is_flagged });
+const withSkipSegments = (ep) => ({ ...episodeView(ep), skipSegments: skipSegmentsFor(ep.id) });
 function safeJson(s, def) { try { return JSON.parse(s); } catch { return def; } }
 
 // rate limiting (login): per ip+username
@@ -322,6 +362,10 @@ function crud(table, fields, opts = {}) {
       send(res, 200, (opts.map || ((r) => r))(row));
     },
     create(req, res, body, admin) {
+      if (body.isAdult !== undefined && body.is_adult === undefined) body.is_adult = body.isAdult ? 1 : 0;
+      if (typeof body.is_adult === 'boolean') body.is_adult = body.is_adult ? 1 : 0;
+      if (body.isFlagged !== undefined && body.is_flagged === undefined) body.is_flagged = body.isFlagged ? 1 : 0;
+      if (typeof body.is_flagged === 'boolean') body.is_flagged = body.is_flagged ? 1 : 0;
       const cols = fields.filter((f) => body[f] !== undefined);
       if (opts.required) for (const r of opts.required) if (body[r] === undefined || body[r] === '') return err(res, 400, `missing ${r}`);
       const vals = cols.map((f) => (f === 'genres' && Array.isArray(body[f])) ? JSON.stringify(body[f]) : body[f]);
@@ -333,6 +377,10 @@ function crud(table, fields, opts = {}) {
       send(res, 201, (opts.map || ((r) => r))(row));
     },
     update(req, res, id, body, admin) {
+      if (body.isAdult !== undefined && body.is_adult === undefined) body.is_adult = body.isAdult ? 1 : 0;
+      if (typeof body.is_adult === 'boolean') body.is_adult = body.is_adult ? 1 : 0;
+      if (body.isFlagged !== undefined && body.is_flagged === undefined) body.is_flagged = body.isFlagged ? 1 : 0;
+      if (typeof body.is_flagged === 'boolean') body.is_flagged = body.is_flagged ? 1 : 0;
       const cols = fields.filter((f) => body[f] !== undefined);
       if (!cols.length) return err(res, 400, 'nothing to update');
       const sets = cols.map((f) => `${f}=?`);
@@ -356,11 +404,11 @@ function crud(table, fields, opts = {}) {
 }
 
 const animeCrud = crud('anime',
-  ['title_ar', 'title_en', 'title_jp', 'title_alt', 'synopsis', 'year', 'season', 'type', 'genres', 'studio', 'rating', 'episode_count', 'status', 'poster_url', 'banner_url', 'featured', 'rank', 'visible', 'downloads_enabled', 'anilist_id'],
+  ['title_ar', 'title_en', 'title_jp', 'title_alt', 'synopsis', 'year', 'season', 'type', 'genres', 'studio', 'rating', 'episode_count', 'status', 'poster_url', 'banner_url', 'featured', 'rank', 'visible', 'downloads_enabled', 'anilist_id', 'is_adult'],
   { softDelete: true, search: ['title_ar', 'title_en', 'title_jp'], map: publicAnime, order: 'rank ASC, id DESC' });
 const episodeCrud = crud('episodes',
-  ['anime_id', 'number', 'title', 'release_date', 'duration_min', 'thumbnail_url', 'op_start', 'op_end', 'ed_start', 'ed_end', 'state', 'scheduled_at', 'special', 'downloads_enabled'],
-  { required: ['anime_id', 'number'], filters: ['anime_id', 'state'], order: 'anime_id ASC, number ASC' });
+  ['anime_id', 'number', 'title', 'release_date', 'duration_min', 'thumbnail_url', 'op_start', 'op_end', 'ed_start', 'ed_end', 'state', 'scheduled_at', 'special', 'downloads_enabled', 'is_flagged'],
+  { required: ['anime_id', 'number'], filters: ['anime_id', 'state'], order: 'anime_id ASC, number ASC', map: episodeView });
 const sourceCrud = crud('sources',
   ['episode_id', 'server_name', 'url', 'kind', 'quality', 'priority', 'enabled', 'download_allowed'],
   { required: ['episode_id', 'server_name', 'url'], filters: ['episode_id', 'enabled'], order: 'priority ASC, id ASC' });
@@ -503,8 +551,10 @@ const server = http.createServer(async (req, res) => {
     if (m && req.method === 'GET') {
       const a = db.prepare('SELECT * FROM anime WHERE id=? AND visible=1 AND deleted_at IS NULL').get(m[1]);
       if (!a) return err(res, 404, 'not found');
-      const episodes = db.prepare(`SELECT e.*, (SELECT COUNT(*) FROM sources s WHERE s.episode_id=e.id AND s.enabled=1) source_count
+      const episodeRows = db.prepare(`SELECT e.*, (SELECT COUNT(*) FROM sources s WHERE s.episode_id=e.id AND s.enabled=1) source_count
         FROM episodes e WHERE e.anime_id=? AND e.state='published' AND (e.scheduled_at IS NULL OR e.scheduled_at<=?) ORDER BY e.number`).all(m[1], now());
+      const segMap = skipSegmentsByEpisode(episodeRows.map((e) => e.id));
+      const episodes = episodeRows.map((e) => ({ ...episodeView(e), skipSegments: segMap.get(e.id) || [] }));
       return send(res, 200, { ...publicAnime(a), episodes });
     }
     m = /^\/api\/public\/episodes\/(\d+)\/sources$/.exec(p);
@@ -513,13 +563,19 @@ const server = http.createServer(async (req, res) => {
       if (!ep) return err(res, 404, 'not found');
       const sources = db.prepare('SELECT id,server_name,url,kind,quality,priority,download_allowed FROM sources WHERE episode_id=? AND enabled=1 ORDER BY priority,id').all(m[1]);
       const subtitles = db.prepare('SELECT id,language,format,url,offset_ms FROM subtitles WHERE episode_id=? AND enabled=1').all(m[1]);
-      return send(res, 200, { episode: ep, sources, subtitles,
+      const skipSegments = skipSegmentsFor(ep.id);
+      const parent = db.prepare('SELECT is_adult FROM anime WHERE id=?').get(ep.anime_id);
+      return send(res, 200, { episode: withSkipSegments(ep), skipSegments,
+        isFlagged: !!ep.is_flagged,
+        isAdult: !!(parent && parent.is_adult), sources, subtitles,
         downloadsEnabled: getSetting('downloads_enabled', '1') === '1' && ep.downloads_enabled === 1 });
     }
     if (p === '/api/public/schedule' && req.method === 'GET') {
-      const rows = db.prepare(`SELECT e.*, a.title_ar, a.title_en, a.poster_url FROM episodes e JOIN anime a ON a.id=e.anime_id
+      const rows = db.prepare(`SELECT e.*, a.title_ar, a.title_en, a.poster_url, a.is_adult FROM episodes e JOIN anime a ON a.id=e.anime_id
         WHERE e.release_date IS NOT NULL AND a.visible=1 AND a.deleted_at IS NULL ORDER BY e.release_date DESC LIMIT 200`).all();
-      return send(res, 200, { items: rows });
+      const segMap = skipSegmentsByEpisode(rows.map((e) => e.id));
+      return send(res, 200, { items: rows.map((e) => ({ ...episodeView(e), is_adult: e.is_adult ? 1 : 0,
+        isAdult: !!e.is_adult, skipSegments: segMap.get(e.id) || [] })) });
     }
     if (p === '/api/public/announcements' && req.method === 'GET') {
       return send(res, 200, { items: db.prepare("SELECT * FROM announcements WHERE published=1 AND (scheduled_at IS NULL OR scheduled_at<=?) ORDER BY id DESC LIMIT 50").all(now()) });
@@ -923,10 +979,11 @@ const server = http.createServer(async (req, res) => {
         if (!Array.isArray(b.items)) return err(res, 400, 'items[] required');
         let created = 0;
         for (const it of b.items.slice(0, 1000)) {
-          db.prepare(`INSERT INTO anime(title_ar,title_en,title_jp,synopsis,year,season,type,genres,studio,rating,episode_count,status,poster_url,banner_url,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(it.title_ar || null, it.title_en || null, it.title_jp || null, it.synopsis || null,
+          db.prepare(`INSERT INTO anime(title_ar,title_en,title_jp,synopsis,year,season,type,genres,studio,rating,episode_count,status,poster_url,banner_url,is_adult,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(it.title_ar || null, it.title_en || null, it.title_jp || null, it.synopsis || null,
             it.year || null, it.season || null, it.type || 'TV', JSON.stringify(it.genres || []), it.studio || null,
-            it.rating || null, it.episode_count || null, it.status || 'ongoing', it.poster_url || null, it.banner_url || null, now(), now());
+            it.rating || null, it.episode_count || null, it.status || 'ongoing', it.poster_url || null, it.banner_url || null,
+            (it.is_adult || it.isAdult) ? 1 : 0, now(), now());
           created++;
         }
         audit(a, 'anime.import', String(created), 'ok', ip);
@@ -1008,6 +1065,43 @@ const server = http.createServer(async (req, res) => {
         const info = db.prepare('DELETE FROM broadcast_notifications WHERE id=?').run(m[1]);
         if (!info.changes) return err(res, 404, 'not found');
         audit(a, 'notifications.broadcast.delete', m[1], 'ok', ip);
+        return send(res, 200, { ok: true });
+      }
+
+      // ---- content protection: per-episode skip segments ----
+      // Same RBAC as editing episodes ('episodes' perm), audit-logged.
+      m = /^\/api\/admin\/episodes\/(\d+)\/skip-segments(?:\/(\d+))?$/.exec(p);
+      if (m && (req.method === 'GET' || req.method === 'POST' || req.method === 'DELETE')) {
+        const a = requirePerm(req, res, 'episodes'); if (!a) return;
+        const ep = db.prepare('SELECT id FROM episodes WHERE id=?').get(m[1]);
+        if (!ep) return err(res, 404, 'episode not found');
+        if (req.method === 'GET')
+          return send(res, 200, { items: skipSegmentsFor(ep.id) });
+        if (req.method === 'POST') {
+          const b = await readJson(req);
+          const startSec = Number(b.startSec !== undefined ? b.startSec : b.start_sec);
+          const endSec = Number(b.endSec !== undefined ? b.endSec : b.end_sec);
+          const type = b.type === undefined || b.type === '' ? 'adult' : String(b.type);
+          const label = b.label === undefined || b.label === null || String(b.label).trim() === ''
+            ? null : String(b.label).trim().slice(0, 200);
+          if (!Number.isFinite(startSec) || !Number.isFinite(endSec) ||
+              startSec < 0 || endSec <= startSec || endSec > 86400)
+            return err(res, 400, 'require 0 <= startSec < endSec (seconds)');
+          if (!SKIP_SEGMENT_TYPES.includes(type))
+            return err(res, 400, `type must be one of: ${SKIP_SEGMENT_TYPES.join(', ')}`);
+          const info = db.prepare(`INSERT INTO episode_skip_segments(episode_id,start_sec,end_sec,type,label,created_at)
+            VALUES(?,?,?,?,?,?)`).run(ep.id, startSec, endSec, type, label, now());
+          audit(a, 'skip_segments.create', `episode:${ep.id} segment:${info.lastInsertRowid} ${startSec}-${endSec} ${type}`, 'ok', ip);
+          const row = db.prepare('SELECT * FROM episode_skip_segments WHERE id=?').get(info.lastInsertRowid);
+          return send(res, 201, segmentView(row));
+        }
+        // DELETE: segment id in path, or ?id= / body {id}
+        let segId = m[2] ? parseInt(m[2], 10) : parseInt(q.id || q.segmentId || '', 10);
+        if (!segId) { const b = await readJson(req).catch(() => ({})); segId = parseInt(b.id || b.segmentId || '', 10); }
+        if (!segId) return err(res, 400, 'segment id required');
+        const info = db.prepare('DELETE FROM episode_skip_segments WHERE id=? AND episode_id=?').run(segId, ep.id);
+        if (!info.changes) return err(res, 404, 'segment not found');
+        audit(a, 'skip_segments.delete', `episode:${ep.id} segment:${segId}`, 'ok', ip);
         return send(res, 200, { ok: true });
       }
 

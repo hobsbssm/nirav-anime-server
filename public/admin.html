@@ -122,6 +122,30 @@ h2{margin:4px 0 14px;font-size:19px}
     <div style="height:12px"></div>
     <input id="catSearch" placeholder="ابحث في الكتالوج…">
     <div id="catList" style="margin-top:10px"></div>
+    <div id="skipEditor" class="hidden" style="margin-top:16px;border-top:1px solid var(--line);padding-top:14px">
+      <h2 id="skipTitle">مقاطع التخطي</h2>
+      <p style="color:var(--muted);font-size:13px;line-height:1.9;margin:0">الحماية مفعّلة دائمًا عند كل المشاهدين ولا يمكن إيقافها. علّم الحلقة اللي فيها مشهد مخلّ، وأضف مقاطع التخطي عشان تُقصّ المشاهد وتشتغل الحلقة عادي — وإذا علّمت الحلقة بدون مقاطع، تُحجب الحلقة نفسها فقط (الأنمي يبقى ظاهرًا). حدّد بداية المقطع ونهايته بصيغة <span dir="ltr">mm:ss</span> أو بالثواني.</p>
+      <label>الحلقة</label>
+      <select id="skipEpisode"></select>
+      <div class="opts" style="margin-top:12px">
+        <label><input type="checkbox" id="epFlagged"> حلقة فيها مشهد مخلّ</label>
+      </div>
+      <div class="err" id="epFlagMsg"></div>
+      <div id="skipList" style="margin-top:10px"></div>
+      <div class="grid2">
+        <div><label>البداية (mm:ss أو ثواني)</label><input id="skipStart" dir="ltr" placeholder="12:34" inputmode="numeric"></div>
+        <div><label>النهاية (mm:ss أو ثواني)</label><input id="skipEnd" dir="ltr" placeholder="13:00" inputmode="numeric"></div>
+        <div><label>النوع</label>
+          <select id="skipType">
+            <option value="adult">محتوى جنسي</option>
+            <option value="immoral">غير أخلاقي</option>
+            <option value="other">أخرى</option>
+          </select></div>
+        <div><label>ملاحظة (اختياري)</label><input id="skipLabel" placeholder="مثال: مشهد حساس"></div>
+      </div>
+      <div class="err" id="skipMsg"></div>
+      <button class="btn small" id="skipAddBtn">إضافة مقطع تخطي</button>
+    </div>
   </details>
 
   <details class="card">
@@ -263,12 +287,144 @@ async function loadCatalog() {
 function renderCatalog(filter) {
   const n = normalize(filter);
   const rows = catalog.filter((a) => !n || normalize(a.title_ar || '').includes(n) || normalize(a.title_en || '').includes(n));
-  $('catList').innerHTML = rows.length ? rows.map((a) =>
-    `<div class="catitem"><span>${escapeHtml(a.title_ar || a.title_en || ('#' + a.id))}</span>
-     <span class="badge">${a.status || ''}</span></div>`).join('')
+  $('catList').innerHTML = rows.length ? rows.map((a) => {
+    const adult = !!(a.isAdult ?? a.is_adult);
+    return `<div class="catitem" style="gap:10px;flex-wrap:wrap">
+     <span>${escapeHtml(a.title_ar || a.title_en || ('#' + a.id))}
+       ${adult ? '<span class="badge bad">محتوى حساس</span>' : ''}</span>
+     <span style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+       <span class="badge">${escapeHtml(a.status || '')}</span>
+       <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--text);cursor:pointer;font-size:13px">
+         <input type="checkbox" data-adult="${a.id}" ${adult ? 'checked' : ''}
+           style="width:auto;accent-color:var(--red)"> فيه محتوى حساس</label>
+       <button class="btn ghost small" data-skip="${a.id}">مقاطع التخطي</button>
+     </span></div>`;
+  }).join('')
     : '<p style="color:var(--muted)">الكتالوج فارغ بعد — ارفع أول حلقة وسيُنشأ الأنمي تلقائيًا.</p>';
 }
 $('catSearch').oninput = (e) => renderCatalog(e.target.value);
+$('catList').addEventListener('change', async (e) => {
+  const id = e.target.dataset && e.target.dataset.adult;
+  if (!id) return;
+  try {
+    const updated = await api('PUT', `/api/admin/anime/${id}`,
+      { is_adult: e.target.checked ? 1 : 0 });
+    const i = catalog.findIndex((a) => a.id === Number(id));
+    if (i >= 0) catalog[i] = { ...catalog[i], ...updated };
+    renderCatalog($('catSearch').value);
+  } catch (err) { e.target.checked = !e.target.checked; alert('تعذّر الحفظ: ' + err.message); }
+});
+$('catList').addEventListener('click', (e) => {
+  const id = e.target.dataset && e.target.dataset.skip;
+  if (id) openSkipEditor(Number(id));
+});
+
+/* ---------- content protection: per-episode flag + skip segments ---------- */
+let skipAnime = null, skipEpisodes = [];
+const SEG_TYPE_AR = { adult: 'محتوى جنسي', immoral: 'غير أخلاقي', other: 'أخرى' };
+function parseTime(v) {
+  const t = String(v || '').trim();
+  if (!t) return NaN;
+  if (!t.includes(':')) return Number(t);
+  const parts = t.split(':').map(Number);
+  if (parts.some((x) => !Number.isFinite(x) || x < 0)) return NaN;
+  return parts.reduce((acc, x) => acc * 60 + x, 0);
+}
+function fmtTime(sec) {
+  const s = Math.round(Number(sec) || 0);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  const mm = h ? String(m).padStart(2, '0') : String(m);
+  return (h ? h + ':' : '') + mm + ':' + String(r).padStart(2, '0');
+}
+async function openSkipEditor(animeId) {
+  skipAnime = catalog.find((a) => a.id === animeId) || null;
+  if (!skipAnime) return;
+  $('skipEditor').classList.remove('hidden');
+  $('skipTitle').textContent = 'مقاطع التخطي — ' +
+    (skipAnime.title_ar || skipAnime.title_en || ('#' + skipAnime.id));
+  $('skipMsg').textContent = ''; $('epFlagMsg').textContent = '';
+  $('skipEpisode').innerHTML = '<option>جارٍ التحميل…</option>';
+  $('skipList').innerHTML = '';
+  try {
+    const r = await api('GET', `/api/admin/episodes?anime_id=${animeId}&limit=500`);
+    skipEpisodes = (r.items || []).slice().sort((x, y) => x.number - y.number);
+    $('skipEpisode').innerHTML = skipEpisodes.length
+      ? skipEpisodes.map((ep) =>
+          `<option value="${ep.id}">الحلقة ${ep.number}${ep.title ? ' — ' + escapeHtml(ep.title) : ''}${(ep.isFlagged ?? ep.is_flagged) ? ' ⚠️' : ''}</option>`).join('')
+      : '<option value="">لا توجد حلقات بعد</option>';
+    await loadSegments();
+  } catch (err) { $('skipMsg').textContent = err.message; }
+  $('skipEditor').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+function currentSkipEpisode() {
+  return skipEpisodes.find((ep) => ep.id === Number($('skipEpisode').value)) || null;
+}
+async function loadSegments() {
+  const ep = currentSkipEpisode();
+  $('epFlagged').checked = !!(ep && (ep.isFlagged ?? ep.is_flagged));
+  $('epFlagged').disabled = !ep;
+  $('skipAddBtn').disabled = !ep;
+  if (!ep) { $('skipList').innerHTML = ''; return; }
+  try {
+    const r = await api('GET', `/api/admin/episodes/${ep.id}/skip-segments`);
+    const items = r.items || [];
+    $('skipList').innerHTML = items.length ? items.map((seg) =>
+      `<div class="catitem"><span dir="ltr">${fmtTime(seg.startSec)} ← ${fmtTime(seg.endSec)}</span>
+       <span class="badge bad">${SEG_TYPE_AR[seg.type] || escapeHtml(seg.type)}</span>
+       <span style="color:var(--muted)">${escapeHtml(seg.label || '')}</span>
+       <button class="btn ghost small" data-segdel="${seg.id}">حذف</button></div>`).join('')
+      : '<p style="color:var(--muted);font-size:13px">لا مقاطع بعد — أضف مقطعًا ليُقصّ المشهد وتشتغل الحلقة، أو علّم «حلقة فيها مشهد مخلّ» بدون مقاطع لحجب الحلقة نفسها.</p>';
+  } catch (err) { $('skipMsg').textContent = err.message; }
+}
+$('skipEpisode').onchange = loadSegments;
+$('epFlagged').onchange = async () => {
+  const ep = currentSkipEpisode();
+  if (!ep) return;
+  $('epFlagMsg').textContent = '';
+  try {
+    const updated = await api('PUT', `/api/admin/episodes/${ep.id}`,
+      { is_flagged: $('epFlagged').checked ? 1 : 0 });
+    Object.assign(ep, updated);
+    $('epFlagMsg').style.color = 'var(--ok)';
+    $('epFlagMsg').textContent = $('epFlagged').checked
+      ? 'عُلّمت الحلقة ✓ — أضف مقاطع التخطي لقصّ المشهد، وبدونها تُحجب الحلقة فقط.'
+      : 'أُلغي تعليم الحلقة ✓';
+  } catch (err) {
+    $('epFlagged').checked = !$('epFlagged').checked;
+    $('epFlagMsg').style.color = ''; $('epFlagMsg').textContent = err.message;
+  }
+};
+$('skipList').addEventListener('click', async (e) => {
+  const segId = e.target.dataset && e.target.dataset.segdel;
+  const ep = currentSkipEpisode();
+  if (!segId || !ep) return;
+  try {
+    await api('DELETE', `/api/admin/episodes/${ep.id}/skip-segments/${segId}`);
+    await loadSegments();
+  } catch (err) { $('skipMsg').textContent = err.message; }
+});
+$('skipAddBtn').onclick = async () => {
+  const ep = currentSkipEpisode();
+  $('skipMsg').textContent = ''; $('skipMsg').style.color = '';
+  if (!ep) return;
+  const startSec = parseTime($('skipStart').value);
+  const endSec = parseTime($('skipEnd').value);
+  if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0 || endSec <= startSec) {
+    $('skipMsg').textContent = 'أدخل بداية ونهاية صحيحتين (النهاية بعد البداية) بصيغة mm:ss أو بالثواني.';
+    return;
+  }
+  try {
+    await api('POST', `/api/admin/episodes/${ep.id}/skip-segments`,
+      { startSec, endSec, type: $('skipType').value, label: $('skipLabel').value.trim() || null });
+    // Marking a cut implies the episode is flagged, so the viewer knows
+    // to enforce it (segments alone are also honoured, belt and braces).
+    if (!$('epFlagged').checked) { $('epFlagged').checked = true; await $('epFlagged').onchange(); }
+    $('skipStart').value = ''; $('skipEnd').value = ''; $('skipLabel').value = '';
+    $('skipMsg').style.color = 'var(--ok)';
+    $('skipMsg').textContent = 'أُضيف مقطع التخطي ✓ — سيُقصّ هذا المشهد تلقائيًا عند كل المشاهدين.';
+    await loadSegments();
+  } catch (err) { $('skipMsg').textContent = err.message; }
+};
 const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 

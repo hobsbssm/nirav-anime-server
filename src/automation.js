@@ -48,6 +48,21 @@ module.exports = function createAutomation(ctx) {
       .run(kind, title, body || null, animeId || null, episodeId || null, now());
   }
   const autoPublish = () => getSetting('auto_publish', '1') === '1';
+  // content protection: attach viewer skip segments to episode feed rows
+  // (table + anime.is_adult are created/migrated in server.js before this runs)
+  function attachSkipSegments(rows, idKey) {
+    if (!rows.length) return rows;
+    const ids = rows.map((r) => r[idKey]);
+    const map = new Map(ids.map((id) => [id, []]));
+    for (const seg of db.prepare(`SELECT * FROM episode_skip_segments
+        WHERE episode_id IN (${ids.map(() => '?').join(',')}) ORDER BY start_sec, id`).all(...ids))
+      if (map.has(seg.episode_id)) map.get(seg.episode_id).push({ id: seg.id,
+        episodeId: seg.episode_id, startSec: seg.start_sec, endSec: seg.end_sec,
+        type: seg.type, label: seg.label || null });
+    return rows.map((r) => ({ ...r, is_adult: r.is_adult ? 1 : 0, isAdult: !!r.is_adult,
+      is_flagged: r.is_flagged ? 1 : 0, isFlagged: !!r.is_flagged,
+      skipSegments: map.get(r[idKey]) || [] }));
+  }
 
   // ---------- naming pattern matching ----------
   const normalize = (s) => String(s || '').toLowerCase().replace(/[._\-]+/g, ' ').replace(/\s+/g, ' ').trim()
@@ -358,14 +373,14 @@ module.exports = function createAutomation(ctx) {
       const since = q.since || new Date(Date.now() - 7 * 864e5).toISOString();
       const uid = userAuth();
       const rows = db.prepare(`SELECT e.id episode_id, e.anime_id, e.number, e.title, e.created_at published_at,
-          a.title_ar, a.title_en, a.poster_url,
+          a.title_ar, a.title_en, a.poster_url, a.is_adult, e.is_flagged,
           ${uid ? '(SELECT auto_download FROM user_follows f WHERE f.user_id=? AND f.anime_id=e.anime_id)' : 'NULL'} auto_download,
           ${uid ? 'EXISTS(SELECT 1 FROM user_follows f WHERE f.user_id=? AND f.anime_id=e.anime_id)' : '0'} followed
         FROM episodes e JOIN anime a ON a.id=e.anime_id
         WHERE e.state='published' AND e.updated_at>=? AND a.visible=1 AND a.deleted_at IS NULL
           AND EXISTS (SELECT 1 FROM sources s WHERE s.episode_id=e.id AND s.enabled=1)
         ORDER BY followed DESC, e.updated_at DESC LIMIT 100`).all(...(uid ? [uid, uid, since] : [since]));
-      send(res, 200, { items: rows, serverTime: now() }); return true;
+      send(res, 200, { items: attachSkipSegments(rows, 'episode_id'), serverTime: now() }); return true;
     }
     if (p === '/api/public/notifications' && req.method === 'GET') {
       const uid = userAuth();
@@ -387,10 +402,11 @@ module.exports = function createAutomation(ctx) {
       const announcements = db.prepare("SELECT * FROM announcements WHERE published=1 AND (scheduled_at IS NULL OR scheduled_at<=?) ORDER BY id DESC LIMIT 20").all(now());
       let newEpisodes = [];
       if (uid) {
-        newEpisodes = db.prepare(`SELECT e.id episode_id, e.anime_id, e.number, a.title_ar, a.title_en, f.auto_download, e.updated_at
+        newEpisodes = db.prepare(`SELECT e.id episode_id, e.anime_id, e.number, a.title_ar, a.title_en, a.is_adult, e.is_flagged, f.auto_download, e.updated_at
           FROM episodes e JOIN anime a ON a.id=e.anime_id JOIN user_follows f ON f.anime_id=e.anime_id AND f.user_id=?
           WHERE e.state='published' AND EXISTS (SELECT 1 FROM sources s WHERE s.episode_id=e.id AND s.enabled=1)
           ORDER BY e.updated_at DESC LIMIT 50`).all(uid);
+        newEpisodes = attachSkipSegments(newEpisodes, 'episode_id');
       }
       send(res, 200, { broadcasts, announcements, newEpisodes, serverTime: now() }); return true;
     }
