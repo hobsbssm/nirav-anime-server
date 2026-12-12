@@ -37,6 +37,33 @@ async function call(method, p, body, token, raw) {
   check('drag-drop zone present', r.text.includes('id="dropzone"') && r.text.includes('اسحب ملفات الحلقات'));
   check('filename parser patterns present',
     r.text.includes('S01E05') && r.text.includes('الحلقة') && r.text.includes('parseFileName'));
+  check('batch assignment panel present', r.text.includes('id="batchPanel"') &&
+    r.text.includes('اختر الأنمي لهذه الملفات') && r.text.includes('batchApplyBtn'));
+  check('batch scopes: untitled/all/selected', r.text.includes('value="untitled"') &&
+    r.text.includes('value="all"') && r.text.includes('value="selected"') &&
+    r.text.includes('data-sel') && r.text.includes('id="selectAll"'));
+  check('batch search/create/season controls', r.text.includes('id="batchSearch"') &&
+    r.text.includes('id="batchAnime"') && r.text.includes('id="batchNewTitle"') &&
+    r.text.includes('id="batchSeason"'));
+  // numbered-only filename parsing, extracted and run for real
+  const parserSrc = /function parseFileName\(name\) \{[\s\S]*?\n\}/.exec(r.text);
+  let parseOk = false, parseExtra = 'parser not found';
+  if (parserSrc) {
+    const parseFileName = eval('(' + parserSrc[0].replace('function parseFileName', 'function') + ')');
+    const cases = [
+      ['01.mkv', '', 1], ['02.mkv', '', 2], ['1.mp4', '', 1], ['١٢.mkv', '', 12],
+      ['الحلقة 5.mp4', '', 5], ['ep07.mkv', '', 7],
+      ['Licensed Show - 05.mp4', 'Licensed Show', 5],
+      ['Licensed Show S02E03.mp4', 'Licensed Show', 3],
+    ];
+    parseOk = cases.every(([name, title, ep]) => {
+      const p = parseFileName(name);
+      const ok = p && p.title === title && p.episode === ep;
+      if (!ok) parseExtra = `${name} -> ${JSON.stringify(p)}`;
+      return ok;
+    });
+  }
+  check('numbered-only files parse episode, empty title', parseOk, parseExtra);
   check('no pirate source references', !/gogoanime|animepahe|9anime|zoro\.|hianime/i.test(r.text));
 
   r = await call('GET', '/admin/logo.png');
