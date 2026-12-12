@@ -34,6 +34,7 @@ const SYSTEM_PROMPT = `أنت «مساعد نيراف الذكي»، مساعد 
 - الصدق بالأرقام قاعدة لا تُكسر: لا تقل أبدًا إن المزامنة أو السحب أو الاستيراد أو النشر «انتهى» أو «جاهز» أو «تم» إلا إذا رجعت لك الأداة بأرقام تثبت ذلك. إذا كان عدد الملفات المفحوصة أو المستوردة صفرًا، قل بصراحة إنه لم يُضف شيء.
 - قبل أي كلام عن مجلدات سحابية أو سحب تلقائي، تحقق من حالة الأتمتة بالأداة. إذا لم تكن هناك مصادر سحب مربوطة ومفعّلة، قل حرفيًا: «ما عندك مجلدات سحابية مربوطة، الحلقات تنضاف بالرفع من موقع الرفع أو تطبيق الإدارة» ووجّهه هناك، ولا تدّعِ أنك سحبت أو زامنت شيئًا.
 - بعد أي إجراء نفّذته، اذكر الأرقام الحقيقية من نتيجة الأداة: عدد الأنمي، وعدد الحلقات المنشورة، وعدد الحلقات بانتظار المصدر. لا أرقام من عندك.
+- إذا لصق المالك رابط ملف فيديو مباشر من مصادره المرخصة أو المملوكة، أضف الحلقة بأداة add_episode_from_url وانشرها فورًا. روابط صفحات المشاهدة أو مواقع القرصنة ارفضها بعربية بسيطة واطلب رابط الملف المباشر من مصدره.
 - كن مختصرًا وعمليًا، واستخدم الأدوات بدل التخمين.`;
 
 const PIRACY_RE = /(قرصنة|مقرصن|مهكّر|مهكر|تورنت|torrent|pirat|سرقة الحلقات|اسرق|روابط مشاهدة مجانية|مواقع مشاهدة مجانية|نزّ?ل (لي )?(الحلقة|الحلقات) من (موقع|النت|الإنترنت)|جيب (لي )?(الحلقة|الحلقات) من (موقع|النت)|ابحث عن (رابط|سيرفر) (مشاهدة|بث) مجاني)/i;
@@ -146,6 +147,60 @@ module.exports = function createAi(ctx) {
   const countsAr = (k) =>
     `الأرقام المؤكدة: الأنمي ${k.anime}، الحلقات المنشورة ${k.publishedEpisodes}، بانتظار المصدر ${k.pendingSource}` +
     (k.awaitingReview ? `، بانتظار المراجعة ${k.awaitingReview}` : '') + '.';
+
+  // ---------- direct episode URL (owner pastes link in chat) ----------
+  const VIDEO_EXT_RE = /\.(mp4|mkv|webm|mov|m4v|m3u8)$/i;
+  const WATCH_HOST_RE = /(youtube\.com|youtu\.be|dailymotion|vimeo|crunchyroll|netflix|shahid|spacetoon|gogoanime|animepahe|9anime|hianime|zoro\.|aniwatch|witanime|animelek|okanime)/i;
+  function parseEpisodeUrl(rawUrl) {
+    let u;
+    try { u = new URL(rawUrl); } catch { throw new Error('الرابط غير صالح — الصق رابط ملف فيديو مباشر كامل'); }
+    if (!/^https?:$/.test(u.protocol))
+      throw new Error('الرابط لازم يبدأ بـ http أو https ويكون ملف فيديو مباشر');
+    const host = u.hostname.toLowerCase();
+    const privateHost = host === 'localhost' || host === '::1' ||
+      /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) || /^169\.254\./.test(host);
+    if (privateHost && process.env.AI_ALLOW_PRIVATE_URLS !== '1')
+      throw new Error('هذا رابط داخلي ما أقدر أوصل له من السيرفر — ارفع الملف من موقع الرفع أو أعطني رابطًا عامًا من مصدرك');
+    if (WATCH_HOST_RE.test(host))
+      throw new Error('هذا رابط صفحة مشاهدة، مو ملف فيديو مباشر، وما أضيف حلقات من صفحات أو مواقع مشاهدة. الصق رابط الملف المباشر من مصدرك المرخص أو المملوك (ينتهي بـ mp4 أو mkv أو webm أو m3u8) وأضيفه فورًا');
+    const filename = decodeURIComponent(u.pathname.split('/').pop() || '');
+    if (!VIDEO_EXT_RE.test(filename))
+      throw new Error('هذا مو رابط ملف فيديو مباشر — لازم ينتهي بـ mp4 أو mkv أو webm أو m3u8. روابط صفحات المشاهدة ما تنفع، الصق رابط الملف نفسه من مصدرك المرخص أو المملوك');
+    return { url: u.toString(), filename };
+  }
+  function parseNameEpisode(filename) {
+    const base = filename.replace(/\.[a-z0-9]{2,4}$/i, '')
+      .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+    let m = /^(.*?)[ ._-]*s(\d{1,2})e(\d{1,4})\b/i.exec(base);
+    if (m) return { title: m[1].replace(/[._]+/g, ' ').trim(), season: +m[2], episode: +m[3] };
+    m = /^(.*?)[ ._-]+(?:الحلقة|episode|ep|e)?[ ._-]*(\d{1,4})(?:[ ._-]|$)/i.exec(base + ' ');
+    if (m && m[1].trim()) return { title: m[1].replace(/[._]+/g, ' ').trim(), season: 1, episode: +m[2] };
+    m = /^(?:الحلقة|episode|ep|e)?[ ._-]*(\d{1,4})$/i.exec(base.trim());
+    if (m) return { title: '', season: 1, episode: +m[1] };
+    return { title: base.replace(/[._]+/g, ' ').trim(), season: 1, episode: null };
+  }
+  async function validateVideoUrl(url) {
+    let r;
+    try {
+      r = await fetch(url, { method: 'GET', redirect: 'follow',
+        headers: { Range: 'bytes=0-1023' }, signal: AbortSignal.timeout(15000) });
+    } catch {
+      throw new Error('ما قدرت أوصل للرابط من السيرفر — تأكد إنه شغال وعام، أو ارفع الملف من موقع الرفع');
+    }
+    const type = (r.headers.get('content-type') || '').toLowerCase();
+    const status = r.status;
+    if (r.body) { try { await r.body.cancel(); } catch {} }
+    if (status < 200 || status >= 400)
+      throw new Error(`الرابط رد بخطأ ${status} — تأكد إنه شغال وعام، أو ارفع الملف من موقع الرفع`);
+    if (/text\/html/.test(type))
+      throw new Error('الرابط يفتح صفحة ويب، مو ملف فيديو — الصق رابط الملف المباشر من مصدرك المرخص أو المملوك');
+    const okType = type.startsWith('video/') || type.includes('mpegurl') ||
+      type.includes('octet-stream') || type === '';
+    if (!okType)
+      throw new Error('نوع الملف في الرابط مو فيديو — الصق رابط ملف mp4 أو mkv أو webm أو m3u8 مباشر');
+    return { status, contentType: type || null, rangeSupported: status === 206 };
+  }
 
   // ---------- tools ----------
   // perm: RBAC permission required. write: true -> proposed action + owner confirm.
@@ -263,19 +318,23 @@ module.exports = function createAi(ctx) {
         return { anime_id: Number(info.lastInsertRowid), title_en: row.title_en };
       } },
     create_anime: { safe: true, perm: 'anime', write: true,
-      desc: 'Create a catalog anime manually from given fields.',
+      // Manual rows have no AniList link/poster and their metadata comes
+      // from the model, so they start HIDDEN: the owner reviews/links
+      // them in the admin before anything posterless or unverified can
+      // appear in the viewer. Prefer create_anime_from_anilist.
+      desc: 'Create a catalog anime manually from given fields (starts hidden until owner review; prefer create_anime_from_anilist for real metadata/poster).',
       params: { title_ar: { type: 'string' }, title_en: { type: 'string' }, synopsis: { type: 'string' },
         year: { type: 'integer' }, genres: { type: 'array', items: { type: 'string' } },
         episode_count: { type: 'integer' }, status: { type: 'string' } }, required: [],
       prepare: async (a) => {
         if (!a.title_ar && !a.title_en) throw new Error('يلزم عنوان عربي أو إنجليزي على الأقل');
-        return { args: a, summary: `إنشاء أنمي «${a.title_ar || a.title_en}» يدويًا` };
+        return { args: a, summary: `إنشاء أنمي «${a.title_ar || a.title_en}» يدويًا (مخفي حتى تراجعه وتربطه بـ AniList)` };
       },
       execute: async (a) => {
-        const info = db.prepare(`INSERT INTO anime(title_ar,title_en,synopsis,year,genres,episode_count,status,created_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?)`).run(a.title_ar || null, a.title_en || null, a.synopsis || null, a.year || null,
-          JSON.stringify(a.genres || []), a.episode_count || null, a.status || 'ongoing', now(), now());
-        return { anime_id: Number(info.lastInsertRowid) };
+        const info = db.prepare(`INSERT INTO anime(title_ar,title_en,synopsis,year,genres,episode_count,status,visible,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?)`).run(a.title_ar || null, a.title_en || null, a.synopsis || null, a.year || null,
+          JSON.stringify(a.genres || []), a.episode_count || null, a.status || 'ongoing', 0, now(), now());
+        return { anime_id: Number(info.lastInsertRowid), visible: 0 };
       } },
     update_anime: { safe: (a) => a.visible === undefined || a.visible !== 0, perm: 'anime', write: true,
       desc: 'Update catalog anime fields (titles, synopsis, status, featured, visible, rank…).',
@@ -334,6 +393,80 @@ module.exports = function createAi(ctx) {
         db.prepare("UPDATE episodes SET state='published',updated_at=? WHERE id=? AND state IN ('pending_source','review')")
           .run(now(), a.episode_id);
         return { source_id: Number(info.lastInsertRowid) };
+      } },
+    add_episode_from_url: { safe: true, perm: 'sources', write: true,
+      desc: 'Add+publish an episode from a DIRECT video file URL the owner pasted (his licensed/owned source; mp4/mkv/webm/m3u8). Validates reachability/content-type, creates/links anime+episode+source, publishes immediately. Never for watch-page or pirate-site links.',
+      params: { url: { type: 'string' }, anime_id: { type: 'integer' },
+        anime_title: { type: 'string' }, anilist_id: { type: 'integer' },
+        episode_number: { type: 'integer' }, season: { type: 'integer' },
+        quality: { type: 'string' } }, required: ['url'],
+      prepare: async (a) => {
+        const { url, filename } = parseEpisodeUrl(a.url);
+        const parsed = parseNameEpisode(filename);
+        const episode = a.episode_number || parsed.episode;
+        if (!episode) throw new Error('ما عرفت رقم الحلقة من اسم الملف — اكتب لي اسم الأنمي ورقم الحلقة مع الرابط');
+        const title = a.anime_title || parsed.title;
+        if (!a.anime_id && !a.anilist_id && !title)
+          throw new Error('ما عرفت الأنمي من اسم الملف — اكتب لي اسم الأنمي ورقم الحلقة مع الرابط');
+        const probe = await validateVideoUrl(url);
+        return { args: { ...a, url, filename, episode_number: episode,
+            season: a.season || parsed.season || 1, anime_title: title || null, _probe: probe },
+          summary: `إضافة ونشر الحلقة ${episode}${title ? ` من «${title}»` : ''} من رابط ملف مباشر` };
+      },
+      execute: async (a) => {
+        let anime = null;
+        if (a.anime_id)
+          anime = db.prepare('SELECT * FROM anime WHERE id=? AND deleted_at IS NULL').get(a.anime_id);
+        if (!anime && a.anilist_id)
+          anime = db.prepare('SELECT * FROM anime WHERE anilist_id=? AND deleted_at IS NULL').get(a.anilist_id);
+        if (!anime && a.anime_title) {
+          const like = `%${a.anime_title}%`;
+          anime = db.prepare(`SELECT * FROM anime WHERE deleted_at IS NULL AND
+            (title_ar LIKE ? OR title_en LIKE ? OR title_alt LIKE ?) ORDER BY id LIMIT 1`)
+            .get(like, like, like);
+        }
+        if (!anime) {
+          // Real metadata/poster from AniList when possible (no fake rows).
+          let media = null;
+          try {
+            media = a.anilist_id ? await anilistById(a.anilist_id)
+              : (await anilistSearch(a.anime_title))[0] || null;
+          } catch {}
+          if (media) {
+            const row = anilistToAnimeRow(media, null);
+            const cols = Object.keys(row);
+            const info = db.prepare(`INSERT INTO anime(${cols.join(',')},created_at,updated_at)
+              VALUES(${cols.map(() => '?').join(',')},?,?)`)
+              .run(...cols.map((c) => row[c]), now(), now());
+            anime = db.prepare('SELECT * FROM anime WHERE id=?').get(info.lastInsertRowid);
+          } else {
+            const isArabic = /[\u0600-\u06FF]/.test(a.anime_title || '');
+            const info = db.prepare(`INSERT INTO anime(title_ar,title_en,status,visible,created_at,updated_at)
+              VALUES(?,?,?,?,?,?)`).run(isArabic ? a.anime_title : null,
+              isArabic ? null : a.anime_title, 'ongoing', 1, now(), now());
+            anime = db.prepare('SELECT * FROM anime WHERE id=?').get(info.lastInsertRowid);
+          }
+        }
+        let ep = db.prepare('SELECT * FROM episodes WHERE anime_id=? AND number=?')
+          .get(anime.id, a.episode_number);
+        if (!ep) {
+          const info = db.prepare(`INSERT INTO episodes(anime_id,number,title,state,created_at,updated_at)
+            VALUES(?,?,?,?,?,?)`).run(anime.id, a.episode_number,
+            a.season > 1 ? `الموسم ${a.season} - الحلقة ${a.episode_number}` : `الحلقة ${a.episode_number}`,
+            'published', now(), now());
+          ep = db.prepare('SELECT * FROM episodes WHERE id=?').get(info.lastInsertRowid);
+        }
+        let source = db.prepare('SELECT * FROM sources WHERE episode_id=? AND url=?').get(ep.id, a.url);
+        if (!source) {
+          const kind = /\.m3u8(\?|$)/i.test(a.url) ? 'hls' : 'direct';
+          const info = db.prepare(`INSERT INTO sources(episode_id,server_name,url,kind,quality,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?)`).run(ep.id, 'NIRAV', a.url, kind, a.quality || '720p', now(), now());
+          source = db.prepare('SELECT * FROM sources WHERE id=?').get(info.lastInsertRowid);
+        }
+        db.prepare("UPDATE episodes SET state='published',updated_at=? WHERE id=?").run(now(), ep.id);
+        return { anime_id: anime.id, anime_title: anime.title_ar || anime.title_en,
+          episode_id: ep.id, episode_number: a.episode_number, source_id: source.id,
+          published: true, probe: a._probe, catalog: catalogCounts() };
       } },
     set_featured: { safe: true, perm: 'homepage', write: true,
       desc: 'Feature/unfeature an anime on the homepage hero.',
@@ -677,11 +810,40 @@ module.exports = function createAi(ctx) {
     if (executed.length && !parts.length) parts.push(countsAr(catalogCounts()));
     return parts.join('\n');
   }
+  // Dedupe repeated paragraphs/sentences (owner screenshot: same
+  // paragraph 3x — model text + fallback summary + verified line).
+  const normPara = (t) => String(t).replace(/\s+/g, ' ').replace(/[.!؟،:؛]+$/g, '').trim();
+  const dedupeReply = (text) => {
+    const paras = String(text || '').split(/\n{2,}/).map((x) => x.trim()).filter(Boolean);
+    const kept = [];
+    for (const para of paras) {
+      const n = normPara(para);
+      if (!n) continue;
+      if (kept.some((k) => { const kn = normPara(k);
+        return kn === n || kn.includes(n) || n.includes(kn); })) continue;
+      kept.push(para);
+    }
+    // Also collapse a sentence repeated inside one paragraph.
+    return kept.map((para) => {
+      const seen = new Set(); const out = [];
+      for (const sent of para.split(/(?<=[.!؟])\s+/)) {
+        const n = normPara(sent);
+        if (n && seen.has(n)) continue;
+        seen.add(n); out.push(sent);
+      }
+      return out.join(' ');
+    }).join('\n\n');
+  };
   const withVerified = (reply, results, executed) => {
     const v = verifiedLine(results, executed);
-    const base = String(reply || '').trim();
-    if (!v || base.includes(v)) return base;
-    return base ? `${base}\n\n${v}` : v;
+    const base = dedupeReply(reply);
+    if (!v) return base;
+    // Don't re-append what the model already said (counts / no-folders).
+    const alreadySaid = base.includes(v) ||
+      (v.includes('الأرقام المؤكدة') && base.includes('الأرقام المؤكدة')) ||
+      (v.includes('ما عندك مجلدات سحابية') && base.includes('ما عندك مجلدات سحابية'));
+    if (alreadySaid) return base;
+    return dedupeReply(base ? `${base}\n\n${v}` : v);
   };
 
   const SETUP = {
@@ -703,6 +865,7 @@ module.exports = function createAi(ctx) {
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*([^*\n]+)\*/g, '$1')
     .trim();
+  const cleanAndDedupe = (t) => dedupeReply(cleanReply(t));
 
   async function handleAdmin(req, res, p, q) {
     if (!p.startsWith('/api/admin/ai/')) return false;
@@ -739,6 +902,33 @@ module.exports = function createAi(ctx) {
         return true;
       }
 
+      // Owner pasted a link: handle deterministically, don't rely on the
+      // model choosing the tool. Direct file -> add+publish; watch page
+      // -> plain Arabic rejection.
+      const urlMatch = /https?:\/\/[^\s<>"']+/.exec(lastUser);
+      if (urlMatch && /(أضف|اضف|ضيف|حلقة|episode|add|^\s*https?:)/i.test(lastUser)) {
+        const act0 = { pending: [], executed: [] };
+        const epMatch = /(?:الحلقة|episode|ep)\s*(\d{1,4})/i.exec(lastUser);
+        const titleGuess = lastUser.replace(urlMatch[0], ' ')
+          .replace(/(أضف|اضف|ضيف|الحلقة|episode|ep)\s*\d*/gi, ' ')
+          .replace(/\s+/g, ' ').trim();
+        const result = await executeTool('add_episode_from_url', {
+          url: urlMatch[0].replace(/[).،]+$/, ''),
+          episode_number: epMatch ? Number(epMatch[1]) : undefined,
+          anime_title: titleGuess.length >= 2 ? titleGuess : undefined,
+        }, a, ip, act0);
+        audit(a, 'ai.chat.url_episode', null, result.error ? 'failed' : 'ok', ip);
+        if (result.error) {
+          send(res, 200, { reply: result.error, actions: [], executedActions: [] });
+        } else {
+          const r = result.result || {};
+          send(res, 200, {
+            reply: `تم ✓ أضفت ونشرت الحلقة ${r.episode_number} من «${r.anime_title}» وتظهر في التطبيق الآن.\n\n${countsAr(catalogCounts())}`,
+            actions: act0.pending, executedActions: act0.executed });
+        }
+        return true;
+      }
+
       const messages = [{ role: 'system', content: SYSTEM_PROMPT }, ...history];
       const act = { pending: [], executed: [] };
       const toolResults = [];
@@ -747,7 +937,7 @@ module.exports = function createAi(ctx) {
           const out = await callLlm(cfg, messages);
           if (!out.toolCalls.length) {
             audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'ok', ip);
-            send(res, 200, { reply: withVerified(cleanReply(out.content) || 'تم.', toolResults, act.executed),
+            send(res, 200, { reply: withVerified(cleanAndDedupe(out.content) || 'تم.', toolResults, act.executed),
               actions: act.pending, executedActions: act.executed });
             return true;
           }
@@ -772,7 +962,7 @@ module.exports = function createAi(ctx) {
         const local = summarizeToolResults(toolResults);
         if (local) {
           audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'fallback-local', ip);
-          send(res, 200, { reply: cleanReply(local), actions: act.pending, executedActions: act.executed });
+          send(res, 200, { reply: cleanAndDedupe(local), actions: act.pending, executedActions: act.executed });
           return true;
         }
         // Tool-calling request rejected (e.g. schema 400) -> retry once
@@ -782,7 +972,7 @@ module.exports = function createAi(ctx) {
             const out = await callLlm(cfg, messages, { noTools: true });
             if (out.content) {
               audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'fallback-notools', ip);
-              send(res, 200, { reply: cleanReply(out.content), actions: act.pending, executedActions: act.executed });
+              send(res, 200, { reply: cleanAndDedupe(out.content), actions: act.pending, executedActions: act.executed });
               return true;
             }
           } catch (e2) { logAiError('ai.chat no-tools retry', e2); }
