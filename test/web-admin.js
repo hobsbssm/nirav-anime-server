@@ -64,6 +64,14 @@ async function call(method, p, body, token, raw) {
     });
   }
   check('numbered-only files parse episode, empty title', parseOk, parseExtra);
+  check('unmistakable upload progress UX present',
+    r.text.includes('id="uploadSummary"') && r.text.includes('position:sticky') &&
+    r.text.includes('id="uploadBanner"') && r.text.includes('data-progress-pct') &&
+    r.text.includes('fmtSpeed') && r.text.includes('جارٍ الرفع') &&
+    r.text.includes('اكتمل ✓ نُشرت الحلقة') && r.text.includes('إعادة المحاولة'));
+  check('XHR streams loaded/total progress + beforeunload guard',
+    r.text.includes('xhr.upload.onprogress') && r.text.includes('onProgress(e.loaded, e.total)') &&
+    r.text.includes("addEventListener('beforeunload'") && r.text.includes('updateProgressUI'));
   check('no pirate source references', !/gogoanime|animepahe|9anime|zoro\.|hianime/i.test(r.text));
 
   r = await call('GET', '/admin/logo.png');
@@ -120,8 +128,15 @@ async function call(method, p, body, token, raw) {
   const hero = r.json.sections.find((x) => x.key === 'hero');
   check('homepage latest includes uploaded anime',
     !!latest && latest.items.some((a) => a.id === animeId), r.text.slice(0, 400));
-  check('homepage hero falls back to owner uploads (prominent)',
-    !!hero && hero.items.some((a) => a.id === animeId), r.text.slice(0, 400));
+  // Dedupe contract (test/homepage.js): an owner upload is pinned in
+  // latest ONLY — hero/popular/seasonal/top_rated must not repeat it,
+  // and empty/small auto rows are hidden/merged instead of repeating
+  // the same lone poster. The viewer fills hero from AniList.
+  check('homepage upload pinned in latest only (no hero repeat)',
+    !hero || !hero.items.some((a) => a.id === animeId), r.text.slice(0, 400));
+  check('homepage anime appears exactly once across sections',
+    r.json.sections.flatMap((x) => x.items.map((a) => a.id))
+      .filter((id) => id === animeId).length === 1, r.text.slice(0, 400));
   check('publish-directly default ON in upload center',
     (await call('GET', '/admin')).text.includes('id="optPublish" checked'));
 
