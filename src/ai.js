@@ -359,7 +359,7 @@ module.exports = function createAi(ctx) {
   async function executeTool(name, args, admin, ip, proposed) {
     const tool = TOOLS[name];
     if (!tool) return { error: `unknown tool ${name}` };
-    if (!can(admin.role, tool.perm)) return { error: `صلاحيتك لا تسمح بأداة ${name}` };
+    if (!can(admin, tool.perm)) return { error: `صلاحيتك لا تسمح بأداة ${name}` };
     for (const r of tool.required) if (args[r] === undefined || args[r] === '') return { error: `missing ${r}` };
     try {
       if (!tool.write) {
@@ -532,7 +532,7 @@ module.exports = function createAi(ctx) {
       }
       const tool = TOOLS[action.tool];
       if (!tool || !tool.write) { err(res, 400, 'unknown action'); return true; }
-      if (!can(a.role, tool.perm)) { err(res, 403, 'صلاحيتك لا تسمح بتنفيذ هذا الإجراء'); return true; }
+      if (!can(a, tool.perm)) { err(res, 403, 'صلاحيتك لا تسمح بتنفيذ هذا الإجراء'); return true; }
       try {
         const result = await tool.execute(JSON.parse(action.args_json));
         db.prepare("UPDATE ai_actions SET status='executed',result_json=?,decided_at=? WHERE id=?")

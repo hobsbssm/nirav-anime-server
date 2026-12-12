@@ -108,10 +108,19 @@ async function call(method, p, body, token, raw) {
   const modToken = r.json.token;
   check('staff login + mustChangePassword', r.status === 200 && r.json.admin.mustChangePassword === true, r.text);
 
-  r = await call('POST', '/api/admin/anime', { title_en: 'Nope' }, modToken);
+  r = await call('GET', '/api/admin/users', undefined, modToken);
+  check('forced password change enforced before API use', r.status === 403 && r.json.error === 'must_change_password', r.text);
+
+  r = await call('POST', '/api/admin/change-password',
+    { currentPassword: 'mod-password-1', newPassword: 'mod-password-2' }, modToken);
+  check('staff changes temp password', r.status === 200, r.text);
+  r = await call('POST', '/api/admin/login', { username: 'mod1', password: 'mod-password-2' });
+  const modToken2 = r.json.token;
+
+  r = await call('POST', '/api/admin/anime', { title_en: 'Nope' }, modToken2);
   check('RBAC: moderator cannot create anime', r.status === 403, r.text);
 
-  r = await call('GET', '/api/admin/users', undefined, modToken);
+  r = await call('GET', '/api/admin/users', undefined, modToken2);
   check('RBAC: moderator can list users', r.status === 200 && r.json.items.length === 1, r.text);
 
   r = await call('GET', '/api/admin/audit', undefined, token);

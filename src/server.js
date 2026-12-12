@@ -73,6 +73,14 @@ CREATE TABLE IF NOT EXISTS login_history(
   id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER, username TEXT, ok INTEGER, ip TEXT, created_at TEXT NOT NULL);
 `);
 
+// employee records migration (additive): full name, mobile, granular permissions
+{
+  const cols = db.prepare('PRAGMA table_info(admins)').all().map((c) => c.name);
+  if (!cols.includes('full_name')) db.exec('ALTER TABLE admins ADD COLUMN full_name TEXT');
+  if (!cols.includes('mobile')) db.exec('ALTER TABLE admins ADD COLUMN mobile TEXT');
+  if (!cols.includes('permissions')) db.exec('ALTER TABLE admins ADD COLUMN permissions TEXT');
+}
+
 // JWT secret: env or generated once and persisted in DB (never in source).
 let JWT_SECRET = process.env.JWT_SECRET || '';
 if (!JWT_SECRET) {
@@ -95,7 +103,17 @@ const PERMS = {
   moderator: ['dashboard', 'users', 'announcements', 'ai'],
   analytics_viewer: ['dashboard', 'analytics'],
 };
-const can = (role, perm) => (PERMS[role] || []).includes('*') || (PERMS[role] || []).includes(perm);
+const ALL_PERMS = ['dashboard', 'anime', 'episodes', 'sources', 'subtitles', 'homepage',
+  'announcements', 'users', 'analytics', 'audit', 'settings', 'upload', 'monitoring', 'ai'];
+function can(roleOrAdmin, perm) {
+  const role = typeof roleOrAdmin === 'string' ? roleOrAdmin : roleOrAdmin.role;
+  if (role === 'super_admin') return true;
+  // granular per-employee permission toggles override role defaults when set
+  if (typeof roleOrAdmin === 'object' && roleOrAdmin.permissions) {
+    try { const list = JSON.parse(roleOrAdmin.permissions); if (Array.isArray(list)) return list.includes(perm); } catch {}
+  }
+  return (PERMS[role] || []).includes('*') || (PERMS[role] || []).includes(perm);
+}
 
 // ---------- crypto helpers ----------
 function hashPassword(pw) {
@@ -184,13 +202,77 @@ function authAdmin(req) {
 function requirePerm(req, res, perm) {
   const admin = authAdmin(req);
   if (!admin) { err(res, 401, 'unauthorized'); return null; }
-  if (!can(admin.role, perm)) { err(res, 403, 'forbidden'); return null; }
+  if (!can(admin, perm)) { err(res, 403, 'forbidden'); return null; }
   return admin;
 }
 
 const automation = require('./automation')({ db, now, getSetting, audit, UPLOAD_DIR, PUBLIC_BASE_URL, send, err, readJson, requirePerm, verifyJwt });
 // AI assistant («مساعد نيراف الذكي») — purely additive, automation untouched.
 const ai = require('./ai')({ db, now, audit, send, err, readJson, requirePerm, can, dashboardData, automation, getSetting });
+
+// ---------- employee WhatsApp welcome ----------
+function normalizeMobile(mobile) {
+  let d = String(mobile || '').replace(/\D/g, '');
+  if (d.startsWith('00')) d = d.slice(2);
+  if (d.length === 9 && d.startsWith('7')) d = '967' + d; // Yemen local format
+  return d;
+}
+function genTempPassword() {
+  return 'Nirav-' + crypto.randomBytes(4).toString('hex') + '-' + crypto.randomInt(100, 999);
+}
+function whatsappMessage(emp, tempPassword, req) {
+  const base = PUBLIC_BASE_URL || `http://${req.headers.host}`;
+  return [
+    `أهلًا ${emp.full_name || emp.username} 👋`,
+    'تم إنشاء حسابك في لوحة إدارة NIRAV Anime.',
+    '',
+    `رابط السيرفر: ${base}`,
+    `اسم المستخدم: ${emp.username}`,
+    `كلمة المرور المؤقتة: ${tempPassword}`,
+    `الدور: ${emp.role}`,
+    '',
+    'خطوات أول دخول:',
+    '1) افتح تطبيق «إدارة نيراف أنمي» وأدخل رابط السيرفر أعلاه.',
+    '2) سجّل دخولك باسم المستخدم وكلمة المرور المؤقتة.',
+    '3) سيطلب منك التطبيق تعيين كلمة مرور جديدة فورًا — عيّنها واحفظها.',
+    '',
+    '⚠️ لا تشارك بيانات الدخول مع أي شخص. كلمة المرور مؤقتة وتتغير عند أول دخول.',
+  ].join('\n');
+}
+async function sendWhatsAppCloud(emp, tempPassword, req) {
+  const token = process.env.WHATSAPP_TOKEN, phoneId = process.env.WHATSAPP_PHONE_ID;
+  if (!token || !phoneId) return { configured: false, sent: false };
+  const to = normalizeMobile(emp.mobile);
+  if (!to) return { configured: true, sent: false, error: 'no mobile number' };
+  const template = process.env.WHATSAPP_TEMPLATE;
+  const base = PUBLIC_BASE_URL || `http://${req.headers.host}`;
+  const payload = template
+    ? { messaging_product: 'whatsapp', to, type: 'template',
+        template: { name: template, language: { code: process.env.WHATSAPP_TEMPLATE_LANG || 'ar' },
+          components: [{ type: 'body', parameters: [
+            { type: 'text', text: emp.full_name || emp.username },
+            { type: 'text', text: emp.username },
+            { type: 'text', text: tempPassword },
+            { type: 'text', text: base }] }] } }
+    : { messaging_product: 'whatsapp', to, type: 'text',
+        text: { body: whatsappMessage(emp, tempPassword, req) } };
+  try {
+    const r = await fetch(`https://graph.facebook.com/v21.0/${phoneId}/messages`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(payload) });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return { configured: true, sent: false, error: JSON.stringify(data).slice(0, 200) };
+    return { configured: true, sent: true, messageId: data.messages && data.messages[0] && data.messages[0].id };
+  } catch (e) { return { configured: true, sent: false, error: String(e.message || e).slice(0, 200) }; }
+}
+async function whatsappPayload(emp, tempPassword, req, admin, ip) {
+  const message = whatsappMessage(emp, tempPassword, req);
+  const digits = normalizeMobile(emp.mobile);
+  const cloud = await sendWhatsAppCloud(emp, tempPassword, req);
+  audit(admin, 'staff.whatsapp_send', emp.username, cloud.sent ? 'cloud-sent' : (cloud.configured ? 'cloud-failed' : 'wa-me-link'), ip);
+  return { message, waMeUrl: digits ? `https://wa.me/${digits}?text=${encodeURIComponent(message)}` : null,
+    cloudConfigured: cloud.configured, cloudSent: cloud.sent, cloudError: cloud.error || null };
+}
 
 // generic CRUD helper
 function crud(table, fields, opts = {}) {
@@ -479,6 +561,10 @@ const server = http.createServer(async (req, res) => {
 
     // ================= ADMIN API =================
     if (p.startsWith('/api/admin/')) {
+      const meAdmin = authAdmin(req);
+      if (meAdmin && meAdmin.must_change_password === 1 &&
+          !['/api/admin/me', '/api/admin/change-password', '/api/admin/logout-all'].includes(p))
+        return err(res, 403, 'must_change_password');
       if (await ai.handleAdmin(req, res, p, q)) return;
       if (await automation.handleAdmin(req, res, p, q)) return;
       if (p === '/api/admin/me' && req.method === 'GET') {
@@ -575,24 +661,51 @@ const server = http.createServer(async (req, res) => {
         const base = PUBLIC_BASE_URL || `http://${req.headers.host}`;
         return send(res, 201, { ok: true, file: stored, bytes: buf.length, url: `${base}/media/${encodeURIComponent(stored)}` });
       }
-      // staff management (super admin only for create/role changes)
+      // staff / employee management (super admin only for create/role/permission changes)
+      const staffView = (r) => ({ id: r.id, username: r.username, email: r.email, full_name: r.full_name,
+        mobile: r.mobile, role: r.role, active: r.active, must_change_password: r.must_change_password,
+        permissions: r.permissions ? safeJson(r.permissions, null) : null,
+        last_login_at: r.last_login_at, created_at: r.created_at });
       if (p === '/api/admin/staff' && req.method === 'GET') {
         const a = requirePerm(req, res, 'dashboard'); if (!a) return;
         if (a.role !== 'super_admin' && a.role !== 'admin') return err(res, 403, 'forbidden');
-        return send(res, 200, { items: db.prepare('SELECT id,username,email,role,active,last_login_at,created_at FROM admins ORDER BY id').all(), roles: ROLES });
+        return send(res, 200, { items: db.prepare('SELECT * FROM admins ORDER BY id').all().map(staffView),
+          roles: ROLES, allPermissions: ALL_PERMS, rolePermissions: PERMS,
+          whatsappCloudConfigured: !!(process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_ID) });
       }
       if (p === '/api/admin/staff' && req.method === 'POST') {
         const a = requirePerm(req, res, 'dashboard'); if (!a) return;
         if (a.role !== 'super_admin') return err(res, 403, 'super admin only');
         const b = await readJson(req);
-        if (!b.username || !b.email || !b.password || b.password.length < 10 || !ROLES.includes(b.role))
-          return err(res, 400, 'username, email, password(>=10), valid role required');
+        if (!b.username || !b.email || !ROLES.includes(b.role))
+          return err(res, 400, 'username, email, valid role required');
+        const tempPassword = b.password && b.password.length >= 10 ? b.password : genTempPassword();
+        const perms = Array.isArray(b.permissions)
+          ? JSON.stringify(b.permissions.filter((x) => ALL_PERMS.includes(x))) : null;
         try {
-          const info = db.prepare('INSERT INTO admins(username,email,password_hash,role,must_change_password,created_at) VALUES(?,?,?,?,1,?)')
-            .run(b.username, b.email, hashPassword(b.password), b.role, now());
+          const info = db.prepare(`INSERT INTO admins(username,email,full_name,mobile,password_hash,role,permissions,must_change_password,created_at)
+            VALUES(?,?,?,?,?,?,?,1,?)`).run(b.username, b.email, b.full_name || null, b.mobile || null,
+            hashPassword(tempPassword), b.role, perms, now());
+          const emp = db.prepare('SELECT * FROM admins WHERE id=?').get(info.lastInsertRowid);
           audit(a, 'staff.create', b.username, 'ok', ip);
-          return send(res, 201, { id: Number(info.lastInsertRowid), username: b.username, role: b.role });
+          const whatsapp = await whatsappPayload(emp, tempPassword, req, a, ip);
+          return send(res, 201, { ...staffView(emp), tempPassword, whatsapp });
         } catch { return err(res, 409, 'username or email exists'); }
+      }
+      m = /^\/api\/admin\/staff\/(\d+)\/(reset-password|whatsapp)$/.exec(p);
+      if (m && req.method === 'POST') {
+        const a = requirePerm(req, res, 'dashboard'); if (!a) return;
+        if (a.role !== 'super_admin') return err(res, 403, 'super admin only');
+        const target = db.prepare('SELECT * FROM admins WHERE id=?').get(m[1]);
+        if (!target) return err(res, 404, 'not found');
+        const b = await readJson(req).catch(() => ({}));
+        const tempPassword = b.password && b.password.length >= 10 ? b.password : genTempPassword();
+        // resend always issues a NEW temporary password (old one is hashed, never recoverable)
+        db.prepare('UPDATE admins SET password_hash=?, must_change_password=1, token_version=token_version+1, failed_logins=0, locked_until=0 WHERE id=?')
+          .run(hashPassword(tempPassword), m[1]);
+        audit(a, m[2] === 'whatsapp' ? 'staff.whatsapp_resend' : 'staff.reset_password', target.username, 'ok', ip);
+        const whatsapp = await whatsappPayload(target, tempPassword, req, a, ip);
+        return send(res, 200, { ok: true, tempPassword, whatsapp });
       }
       m = /^\/api\/admin\/staff\/(\d+)$/.exec(p);
       if (m && (req.method === 'PUT' || req.method === 'DELETE')) {
@@ -600,18 +713,39 @@ const server = http.createServer(async (req, res) => {
         if (a.role !== 'super_admin') return err(res, 403, 'super admin only');
         const target = db.prepare('SELECT * FROM admins WHERE id=?').get(m[1]);
         if (!target) return err(res, 404, 'not found');
-        if (target.role === 'super_admin' && db.prepare("SELECT COUNT(*) c FROM admins WHERE role='super_admin' AND active=1").get().c <= 1)
-          return err(res, 400, 'cannot remove/disable the last super admin');
+        const lastSuper = target.role === 'super_admin' &&
+          db.prepare("SELECT COUNT(*) c FROM admins WHERE role='super_admin' AND active=1").get().c <= 1;
         if (req.method === 'DELETE') {
-          db.prepare('UPDATE admins SET active=0, token_version=token_version+1 WHERE id=?').run(m[1]);
-          audit(a, 'staff.disable', target.username, 'ok', ip);
+          if (Number(m[1]) === a.id) return err(res, 400, 'cannot delete yourself');
+          if (lastSuper) return err(res, 400, 'cannot remove/disable the last super admin');
+          if (q.hard === '1') {
+            db.prepare('DELETE FROM admins WHERE id=?').run(m[1]);
+            audit(a, 'staff.delete', target.username, 'ok', ip);
+          } else {
+            db.prepare('UPDATE admins SET active=0, token_version=token_version+1 WHERE id=?').run(m[1]);
+            audit(a, 'staff.suspend', target.username, 'ok', ip);
+          }
           return send(res, 200, { ok: true });
         }
         const b = await readJson(req);
-        if (b.role && ROLES.includes(b.role)) db.prepare('UPDATE admins SET role=? WHERE id=?').run(b.role, m[1]);
-        if (b.active !== undefined) db.prepare('UPDATE admins SET active=?, token_version=token_version+1 WHERE id=?').run(b.active ? 1 : 0, m[1]);
+        if (b.role && ROLES.includes(b.role) && !(lastSuper && b.role !== 'super_admin'))
+          db.prepare('UPDATE admins SET role=? WHERE id=?').run(b.role, m[1]);
+        for (const f of ['full_name', 'email', 'mobile', 'username'])
+          if (b[f] !== undefined) {
+            try { db.prepare(`UPDATE admins SET ${f}=? WHERE id=?`).run(b[f] || null, m[1]); }
+            catch { return err(res, 409, `${f} already exists`); }
+          }
+        if (b.permissions !== undefined)
+          db.prepare('UPDATE admins SET permissions=? WHERE id=?')
+            .run(Array.isArray(b.permissions) ? JSON.stringify(b.permissions.filter((x) => ALL_PERMS.includes(x))) : null, m[1]);
+        if (b.active !== undefined) {
+          if (!b.active && lastSuper) return err(res, 400, 'cannot suspend the last super admin');
+          // suspension/reactivation revokes existing sessions immediately
+          db.prepare('UPDATE admins SET active=?, token_version=token_version+1 WHERE id=?').run(b.active ? 1 : 0, m[1]);
+          audit(a, b.active ? 'staff.reactivate' : 'staff.suspend', target.username, 'ok', ip);
+        }
         audit(a, 'staff.update', target.username, 'ok', ip);
-        return send(res, 200, { ok: true });
+        return send(res, 200, staffView(db.prepare('SELECT * FROM admins WHERE id=?').get(m[1])));
       }
       // users management
       if (p === '/api/admin/users' && req.method === 'GET') {

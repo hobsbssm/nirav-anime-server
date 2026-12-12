@@ -104,3 +104,18 @@ Ollama-compatible host). Truly self-hosting an open model needs GPU hosting,
 which the free tier does not provide — the free Gemini key is the practical
 smart route. Keys live only in server env: never in the APK, never in git.
 Without a key the assistant shows setup guidance instead of fake replies.
+
+## Employee WhatsApp welcome messages
+Creating an employee (name, email, username, mobile, role, granular
+permissions) generates a ready Arabic WhatsApp message with server link,
+username, temporary password (forced change on first login), and steps.
+- **Default (zero config):** the admin app opens a `wa.me` link to the
+  employee's number with the message prefilled — one tap to send.
+- **Automatic:** set `WHATSAPP_TOKEN` + `WHATSAPP_PHONE_ID` (and ideally
+  `WHATSAPP_TEMPLATE`, an approved template with 4 body params:
+  name/username/temp password/server URL) from a Meta WhatsApp Business
+  account. This requires Meta business verification and template approval;
+  without it, automatic sending does not work and the app says so honestly.
+  Free-form text only delivers inside the 24 h customer-service window —
+  use an approved template for first contact.
+Only temporary passwords are sent; sends are audit-logged without values.

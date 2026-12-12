@@ -36,3 +36,10 @@ services:
         sync: false
       - key: AI_MODEL
         sync: false # optional model override
+      # Optional WhatsApp Business Cloud API (automatic credential delivery):
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_ID
+        sync: false
+      - key: WHATSAPP_TEMPLATE
+        sync: false # approved template name (recommended for first contact)
