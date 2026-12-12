@@ -80,7 +80,14 @@ async function call(method, p, body, token, raw) {
   check('create subtitle', r.status === 201, r.text);
 
   r = await call('GET', '/api/public/homepage');
-  check('public homepage has sections', r.status === 200 && r.json.sections.length >= 6, r.text.slice(0, 200));
+  // Deduped homepage: no empty/repeated rows; the one uploaded anime
+  // is pinned in latest and appears exactly once (see test/homepage.js).
+  check('public homepage deduped sections', r.status === 200 &&
+    r.json.sections.length >= 1 &&
+    r.json.sections.every((s) => s.items.length >= 1) &&
+    r.json.sections.flatMap((s) => s.items.map((i) => i.id))
+      .filter((id) => id === animeId).length === 1 &&
+    r.json.sections.some((s) => s.key === 'latest'), r.text.slice(0, 200));
 
   r = await call('GET', '/api/public/anime?search=Test');
   check('public search finds anime', r.status === 200 && r.json.total === 1, r.text);
