@@ -49,3 +49,10 @@ services:
         sync: false
       - key: WHATSAPP_TEMPLATE
         sync: false # approved template name (recommended for first contact)
+      # FCM instant push (broadcasts arrive closed-app, sound+vibration).
+      # Upload the Firebase service-account JSON as a Render Secret File
+      # named exactly: nirav-firebase-adminsdk.json
+      # (mounted at /etc/secrets/nirav-firebase-adminsdk.json).
+      # Without it push is inert and polling still delivers.
+      - key: FCM_SERVICE_ACCOUNT_PATH
+        value: /etc/secrets/nirav-firebase-adminsdk.json
