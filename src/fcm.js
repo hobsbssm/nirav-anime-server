@@ -123,23 +123,31 @@ function createFcm({ db, env = process.env, fetchImpl = fetch, logger = console 
    * devices are guest-registered, so pushing to all devices would leak
    * followers-only content — polling still delivers it to followers.
    */
+  let lastPushResult = null;
+  function record(row, result, devices) {
+    lastPushResult = { at: new Date().toISOString(), broadcastId: row.id,
+      devices: devices == null ? null : devices, sent: result.sent,
+      pruned: result.pruned, failed: result.failed, skipped: result.skipped };
+    return result;
+  }
+
   async function sendBroadcast(row) {
     const result = { configured: configured(), sent: 0, pruned: 0, failed: 0, skipped: null };
     if (!result.configured) {
       result.skipped = 'no-credentials';
       logger.log(`[fcm] broadcast ${row.id}: push skipped (no service account configured), polling fallback active`);
-      return result;
+      return record(row, result, 0);
     }
     if (row.audience && row.audience !== 'all') {
       result.skipped = 'followers-audience';
       logger.log(`[fcm] broadcast ${row.id}: push skipped (followers audience, polling delivers)`);
-      return result;
+      return record(row, result, 0);
     }
     const devices = db.prepare('SELECT device_id, fcm_token FROM devices WHERE fcm_token IS NOT NULL AND fcm_token != \'\'').all();
     if (!devices.length) {
       result.skipped = 'no-devices';
       logger.log(`[fcm] broadcast ${row.id}: no registered devices yet`);
-      return result;
+      return record(row, result, 0);
     }
     let token;
     try {
@@ -147,7 +155,7 @@ function createFcm({ db, env = process.env, fetchImpl = fetch, logger = console 
     } catch (e) {
       result.failed = devices.length;
       logger.error(`[fcm] broadcast ${row.id}: ${e.message}`);
-      return result;
+      return record(row, result, devices.length);
     }
     const apiBase = (env.FCM_API_BASE || 'https://fcm.googleapis.com').replace(/\/$/, '');
     const url = `${apiBase}/v1/projects/${creds.project_id}/messages:send`;
@@ -183,10 +191,10 @@ function createFcm({ db, env = process.env, fetchImpl = fetch, logger = console 
     }
     await Promise.all(Array.from({ length: Math.min(10, devices.length) }, worker));
     logger.log(`[fcm] broadcast ${row.id}: sent=${result.sent} pruned=${result.pruned} failed=${result.failed}`);
-    return result;
+    return record(row, result, devices.length);
   }
 
-  return { configured, sendBroadcast, CHANNEL_ID };
+  return { configured, sendBroadcast, lastPush: () => lastPushResult, CHANNEL_ID };
 }
 
 module.exports = { createFcm, DEFAULT_SECRET_PATH, CHANNEL_ID };

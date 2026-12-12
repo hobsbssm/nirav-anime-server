@@ -506,7 +506,8 @@ const server = http.createServer(async (req, res) => {
         setupRequired: db.prepare('SELECT COUNT(*) c FROM admins').get().c === 0,
         maintenance: getSetting('maintenance_mode', '0') === '1',
         push: { configured: fcm.configured(),
-          devices: db.prepare('SELECT COUNT(*) c FROM devices').get().c },
+          devices: db.prepare('SELECT COUNT(*) c FROM devices').get().c,
+          lastPush: fcm.lastPush() },
         backup: persistence.getStatus() });
     }
 
@@ -632,7 +633,8 @@ const server = http.createServer(async (req, res) => {
         ON CONFLICT(device_id) DO UPDATE SET fcm_token=excluded.fcm_token,
           platform=excluded.platform, updated_at=excluded.updated_at`)
         .run(deviceId, fcmToken, platform, now(), now());
-      return send(res, 200, { ok: true, pushConfigured: fcm.configured() });
+      return send(res, 200, { ok: true, registered: true, pushConfigured: fcm.configured(),
+        devices: db.prepare('SELECT COUNT(*) c FROM devices').get().c });
     }
     if (p === '/api/public/notifications/read' && req.method === 'POST') {
       const b = await readJson(req);
@@ -1118,11 +1120,25 @@ const server = http.createServer(async (req, res) => {
         fcm.sendBroadcast(row).catch((e) => console.error('[fcm]', e.message));
         return send(res, 201, { ok: true, notification: broadcastView(row) });
       }
+      if (p === '/api/admin/notifications/test-push' && req.method === 'POST') {
+        const a = requirePerm(req, res, 'notifications'); if (!a) return;
+        const info = db.prepare(`INSERT INTO broadcast_notifications(title,body,audience,sent_by,sent_by_name,created_at)
+          VALUES(?,?,?,?,?,?)`).run('إشعار تجريبي 🔔', 'هذا إشعار تجريبي من لوحة إدارة نيراف أنمي — الإشعارات شغالة ✓',
+          'all', a.id, a.username, now());
+        const row = db.prepare('SELECT * FROM broadcast_notifications WHERE id=?').get(info.lastInsertRowid);
+        const result = await fcm.sendBroadcast(row).catch((e) => ({ sent: 0, failed: 0, pruned: 0, skipped: e.message }));
+        audit(a, 'notifications.test_push', `${row.id}:sent=${result.sent}`, 'ok', ip);
+        return send(res, 201, { ok: true, notification: broadcastView(row), push: result,
+          devices: db.prepare('SELECT COUNT(*) c FROM devices').get().c });
+      }
       if (p === '/api/admin/notifications/broadcasts' && req.method === 'GET') {
         const a = requirePerm(req, res, 'notifications'); if (!a) return;
         const rows = db.prepare(`SELECT n.*, (SELECT COUNT(*) FROM notification_reads r WHERE r.notification_id=n.id) read_count
           FROM broadcast_notifications n ORDER BY n.id DESC LIMIT 100`).all();
-        return send(res, 200, { items: rows.map(broadcastView) });
+        return send(res, 200, { items: rows.map(broadcastView),
+          push: { configured: fcm.configured(),
+            devices: db.prepare('SELECT COUNT(*) c FROM devices').get().c,
+            lastPush: fcm.lastPush() } });
       }
       m = /^\/api\/admin\/notifications\/broadcasts\/(\d+)\/resend$/.exec(p);
       if (m && req.method === 'POST') {

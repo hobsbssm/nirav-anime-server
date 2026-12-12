@@ -153,6 +153,26 @@ async function waitFor(fn, timeoutMs = 5000) {
   check('resend pushed', await waitFor(() => received.sends.length === sendsBefore + 1));
   check('access token cached across sends', received.tokenRequests.length === 1);
 
+  // device re-registration after a server wipe: same deviceId+token POST
+  // again must confirm registered:true (viewer now always re-POSTs)
+  r = await call('POST', '/api/public/devices', { deviceId: 'dev-3', fcmToken: 'good-token' });
+  check('re-register confirms registered:true', r.status === 200 && r.json.registered === true && r.json.devices >= 1, r.text);
+
+  // health exposes lastPush result
+  r = await call('GET', '/api/health');
+  check('health push.devices + lastPush', r.json.push.devices >= 1 &&
+    r.json.push.lastPush && typeof r.json.push.lastPush.sent === 'number', r.text);
+
+  // admin test-push sends + reports devices/sent
+  const sendsBeforeTest = received.sends.length;
+  r = await call('POST', '/api/admin/notifications/test-push', {}, token);
+  check('test-push created + sent', r.status === 201 && r.json.push.sent >= 1 && r.json.devices >= 1, r.text);
+  check('test-push reached FCM mock', received.sends.length > sendsBeforeTest);
+
+  // broadcasts list carries push meta for admin UI
+  r = await call('GET', '/api/admin/notifications/broadcasts', undefined, token);
+  check('broadcasts push meta', r.json.push && r.json.push.devices >= 1 && !!r.json.push.lastPush, r.text);
+
   // no-credentials module is inert
   const { createFcm } = require('../src/fcm');
   const inert = createFcm({ db, env: {}, logger: { log() {}, error() {} } });
