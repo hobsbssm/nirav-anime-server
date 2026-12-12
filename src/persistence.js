@@ -231,6 +231,7 @@ function startBackups(db, dataDir, env = process.env, fetchImpl = fetch) {
         throw new Error(`backup verify size mismatch head=${head.bytes} uploaded=${bytes}`);
       status.lastUploadAt = new Date().toISOString();
       status.lastUploadBytes = bytes;
+      status.lastError = null; status.lastErrorAt = null;
       status.uploads++;
       console.log(`[persistence] backup snapshot uploaded (${bytes} bytes, ${reason})`);
       return true;
