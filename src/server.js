@@ -81,6 +81,10 @@ CREATE TABLE IF NOT EXISTS notification_reads(
   UNIQUE(notification_id, user_id, device_id));
 CREATE TABLE IF NOT EXISTS login_history(
   id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER, username TEXT, ok INTEGER, ip TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS devices(
+  device_id TEXT PRIMARY KEY, fcm_token TEXT, platform TEXT DEFAULT 'android',
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_devices_fcm_token ON devices(fcm_token);
 `);
 
 // employee records migration (additive): full name, mobile, granular permissions
@@ -89,6 +93,12 @@ CREATE TABLE IF NOT EXISTS login_history(
   if (!cols.includes('full_name')) db.exec('ALTER TABLE admins ADD COLUMN full_name TEXT');
   if (!cols.includes('mobile')) db.exec('ALTER TABLE admins ADD COLUMN mobile TEXT');
   if (!cols.includes('permissions')) db.exec('ALTER TABLE admins ADD COLUMN permissions TEXT');
+}
+// google sign-in migration (additive): stable Google subject id per viewer
+{
+  const cols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  if (!cols.includes('google_sub')) db.exec('ALTER TABLE users ADD COLUMN google_sub TEXT');
+  if (!cols.includes('display_name')) db.exec('ALTER TABLE users ADD COLUMN display_name TEXT');
 }
 
 // JWT secret: env or generated once and persisted in DB (never in source).
@@ -221,6 +231,8 @@ const automation = require('./automation')({ db, now, getSetting, audit, UPLOAD_
 const ai = require('./ai')({ db, now, audit, send, err, readJson, requirePerm, can, dashboardData, automation, getSetting });
 // Prayer-time lock + maintenance mode (viewer app-state) — additive.
 const appstate = require('./appstate')({ db, getSetting, audit, send, err, readJson, requirePerm });
+// FCM instant push for broadcasts — additive, inert without credentials.
+const fcm = require('./fcm').createFcm({ db });
 
 // ---------- employee WhatsApp welcome ----------
 function normalizeMobile(mobile) {
@@ -413,7 +425,9 @@ const server = http.createServer(async (req, res) => {
     if (p === '/' || p === '/api/health') {
       return send(res, 200, { service: 'nirav-anime-server', status: 'ok', version: '1.0.0',
         setupRequired: db.prepare('SELECT COUNT(*) c FROM admins').get().c === 0,
-        maintenance: getSetting('maintenance_mode', '0') === '1' });
+        maintenance: getSetting('maintenance_mode', '0') === '1',
+        push: { configured: fcm.configured(),
+          devices: db.prepare('SELECT COUNT(*) c FROM devices').get().c } });
     }
 
     // ---- media files (uploaded owner files, Range streaming) ----
@@ -500,6 +514,22 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/public/announcements' && req.method === 'GET') {
       return send(res, 200, { items: db.prepare("SELECT * FROM announcements WHERE published=1 AND (scheduled_at IS NULL OR scheduled_at<=?) ORDER BY id DESC LIMIT 50").all(now()) });
     }
+    if (p === '/api/public/devices' && req.method === 'POST') {
+      // Viewer registers/refreshes its FCM token for instant push.
+      const b = await readJson(req);
+      const deviceId = typeof b.deviceId === 'string' ? b.deviceId.trim().slice(0, 128) : '';
+      const fcmToken = typeof b.fcmToken === 'string' ? b.fcmToken.trim() : '';
+      const platform = typeof b.platform === 'string' && b.platform ? b.platform.slice(0, 32) : 'android';
+      if (!deviceId) return err(res, 400, 'deviceId required');
+      if (!fcmToken || fcmToken.length > 4096) return err(res, 400, 'valid fcmToken required');
+      // One token belongs to one device: drop stale rows holding this token.
+      db.prepare('DELETE FROM devices WHERE fcm_token=? AND device_id!=?').run(fcmToken, deviceId);
+      db.prepare(`INSERT INTO devices(device_id,fcm_token,platform,created_at,updated_at) VALUES(?,?,?,?,?)
+        ON CONFLICT(device_id) DO UPDATE SET fcm_token=excluded.fcm_token,
+          platform=excluded.platform, updated_at=excluded.updated_at`)
+        .run(deviceId, fcmToken, platform, now(), now());
+      return send(res, 200, { ok: true, pushConfigured: fcm.configured() });
+    }
     if (p === '/api/public/notifications/read' && req.method === 'POST') {
       const b = await readJson(req);
       const ids = (Array.isArray(b.ids) ? b.ids : []).map((x) => parseInt(x, 10)).filter(Boolean).slice(0, 200);
@@ -528,6 +558,52 @@ const server = http.createServer(async (req, res) => {
         .run(b.type, b.animeId || null, b.episodeId || null, userId, b.quality || null, b.device || null, now());
       if (userId) db.prepare('UPDATE users SET last_seen_at=? WHERE id=?').run(now(), userId);
       return send(res, 201, { ok: true });
+    }
+    if (p === '/api/public/auth/google' && req.method === 'POST') {
+      // Google sign-in: verify the ID token with Google (audience must be
+      // our web client ID), then upsert the viewer account by google_sub /
+      // email and issue a viewer JWT. Consent screen is in Testing mode
+      // (owner 888 is a test user) until published.
+      const b = await readJson(req);
+      const idToken = typeof b.idToken === 'string' ? b.idToken : '';
+      if (!idToken || idToken.length > 8192) return err(res, 400, 'idToken required');
+      const clientId = process.env.GOOGLE_WEB_CLIENT_ID ||
+        '212470897038-f3rs3kktf9q6g2ajlosirftia3ksmmnq.apps.googleusercontent.com';
+      const tokeninfoUrl = process.env.GOOGLE_TOKENINFO_URL ||
+        'https://oauth2.googleapis.com/tokeninfo';
+      let info;
+      try {
+        const r = await fetch(`${tokeninfoUrl}?id_token=${encodeURIComponent(idToken)}`);
+        info = await r.json().catch(() => null);
+        if (!r.ok || !info) return err(res, 401, 'invalid google token');
+      } catch { return err(res, 502, 'google verification unavailable'); }
+      const issOk = ['accounts.google.com', 'https://accounts.google.com'].includes(info.iss);
+      const expOk = Number(info.exp) * 1000 > Date.now();
+      if (!issOk || !expOk || info.aud !== clientId || !info.sub || !info.email)
+        return err(res, 401, 'invalid google token');
+      if (String(info.email_verified) !== 'true')
+        return err(res, 401, 'google email not verified');
+      let user = db.prepare('SELECT * FROM users WHERE google_sub=?').get(info.sub) ||
+        db.prepare('SELECT * FROM users WHERE email=?').get(info.email);
+      if (!user) {
+        let username = (info.email.split('@')[0] || 'viewer').replace(/[^\w.\-]/g, '_').slice(0, 40) || 'viewer';
+        if (db.prepare('SELECT id FROM users WHERE username=?').get(username))
+          username = `${username}-${crypto.randomBytes(3).toString('hex')}`;
+        // Random unusable password: Google accounts sign in via Google.
+        const info2 = db.prepare(`INSERT INTO users(username,email,password_hash,google_sub,display_name,created_at,last_seen_at)
+          VALUES(?,?,?,?,?,?,?)`).run(username, info.email,
+          hashPassword(crypto.randomBytes(32).toString('hex')), info.sub,
+          info.name || null, now(), now());
+        user = db.prepare('SELECT * FROM users WHERE id=?').get(info2.lastInsertRowid);
+      } else {
+        db.prepare('UPDATE users SET google_sub=?, display_name=COALESCE(?,display_name), last_seen_at=? WHERE id=?')
+          .run(info.sub, info.name || null, now(), user.id);
+        user = db.prepare('SELECT * FROM users WHERE id=?').get(user.id);
+      }
+      if (user.status !== 'active') return err(res, 403, 'account ' + user.status);
+      return send(res, 200, { token: signJwt({ sub: user.id, kind: 'user' }, 30 * 86400),
+        user: { id: user.id, username: user.username, email: user.email,
+          name: user.display_name || info.name || '' } });
     }
     if (p === '/api/public/users/register' && req.method === 'POST') {
       if (getSetting('registration_enabled', '1') !== '1') return err(res, 403, 'registration disabled');
@@ -892,6 +968,8 @@ const server = http.createServer(async (req, res) => {
           audience, a.id, a.username, now());
         audit(a, 'notifications.broadcast', `${info.lastInsertRowid}:${audience}`, 'ok', ip);
         const row = db.prepare('SELECT * FROM broadcast_notifications WHERE id=?').get(info.lastInsertRowid);
+        // Instant FCM push, async: never blocks/fails the broadcast response.
+        fcm.sendBroadcast(row).catch((e) => console.error('[fcm]', e.message));
         return send(res, 201, { ok: true, notification: broadcastView(row) });
       }
       if (p === '/api/admin/notifications/broadcasts' && req.method === 'GET') {
@@ -910,6 +988,7 @@ const server = http.createServer(async (req, res) => {
           src.audience, a.id, a.username, now());
         audit(a, 'notifications.broadcast.resend', `${m[1]}->${info.lastInsertRowid}`, 'ok', ip);
         const row = db.prepare('SELECT * FROM broadcast_notifications WHERE id=?').get(info.lastInsertRowid);
+        fcm.sendBroadcast(row).catch((e) => console.error('[fcm]', e.message));
         return send(res, 201, { ok: true, notification: broadcastView(row) });
       }
       m = /^\/api\/admin\/notifications\/broadcasts\/(\d+)$/.exec(p);
@@ -960,4 +1039,4 @@ if (require.main === module) {
   });
 }
 try { require('./persistence').startBackups(db, DATA_DIR); } catch (e) { console.error('[persistence]', e.message); }
-module.exports = { server, db, automation, ai, appstate };
+module.exports = { server, db, automation, ai, appstate, fcm };
