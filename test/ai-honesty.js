@@ -42,6 +42,10 @@ const mockLlm = http.createServer((req, res) => {
     if (/اسحب|شغّل الأتمتة|شغل الأتمتة/.test(text)) return toolCall('run_automation_sync', { job: 'ingest' });
     if (/حالة الأتمتة/.test(text)) return toolCall('automation_status', {});
     if (/أضف أنمي|اضف انمي/.test(text)) return toolCall('create_anime', { title_en: 'Honesty Anime' });
+    if (/كرر/.test(text)) {
+      const para = 'ما عندك مجلدات سحابية مربوطة، الحلقات تنضاف بالرفع من موقع الرفع أو تطبيق الإدارة.';
+      return reply({ role: 'assistant', content: [para, para, para].join('\n\n') });
+    }
     return reply({ role: 'assistant', content: 'أهلًا يا صاحب المنصة' });
   });
 });
@@ -58,6 +62,7 @@ const mockLlm = http.createServer((req, res) => {
   process.env.AI_BASE_URL = `http://127.0.0.1:${mockLlm.address().port}/v1`;
   process.env.AI_API_KEY = 'test-key-not-real';
   process.env.AI_MODEL = 'mock-model';
+  process.env.AI_ALLOW_PRIVATE_URLS = '1'; // local mock video server in tests
   const { server, automation } = require('../src/server');
   await new Promise((r) => server.listen(0, r));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -142,6 +147,35 @@ const mockLlm = http.createServer((req, res) => {
   check('admin run/ingest structured result',
     r.status === 200 && r.json.result && typeof r.json.result.checkedFiles === 'number' &&
     typeof r.json.result.imported === 'number', r.text);
+
+  r = await chat('كرر الكلام');
+  check('reply dedupe: repeated paragraph appears once',
+    r.status === 200 &&
+    (r.json.reply.match(/ما عندك مجلدات سحابية/g) || []).length === 1, r.json.reply);
+
+  // owner pastes direct episode link -> added + published immediately
+  const videoSrv = http.createServer((req, res) => {
+    res.writeHead(req.headers.range ? 206 : 200,
+      { 'Content-Type': 'video/x-matroska', 'Content-Range': 'bytes 0-1023/4096' });
+    res.end(Buffer.alloc(1024, 1));
+  });
+  await new Promise((r) => videoSrv.listen(0, r));
+  const vbase = `http://127.0.0.1:${videoSrv.address().port}`;
+  r = await chat(`أضف الحلقة 2 من ONE PIECE ${vbase}/ONE%20PIECE%20-%2002.mkv`);
+  check('pasted direct link: episode added+published with verified counts',
+    r.status === 200 && /أضفت ونشرت الحلقة 2/.test(r.json.reply) &&
+    /الحلقات المنشورة 2/.test(r.json.reply) &&
+    r.json.executedActions.length === 1, r.text);
+  r = await call('GET', '/api/public/homepage');
+  check('pasted-link episode anime in homepage latest',
+    r.json.sections.find((x) => x.key === 'latest').items.length >= 1, r.text.slice(0, 200));
+  r = await chat('أضف الحلقة https://www.youtube.com/watch?v=abc123');
+  check('watch-page link rejected plainly, nothing added',
+    r.status === 200 && /صفحة مشاهدة/.test(r.json.reply) &&
+    r.json.executedActions.length === 0, r.text);
+  r = await chat(`أضف الحلقة 3 ${vbase}/page.html`);
+  check('non-video link rejected', /مو رابط ملف فيديو مباشر/.test(r.json.reply), r.text);
+  videoSrv.close();
 
   console.log(`\nai-honesty tests: ${passed} passed, ${failed} failed`);
   server.close(); mockLlm.close();
