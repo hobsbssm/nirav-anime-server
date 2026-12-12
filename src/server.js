@@ -275,6 +275,7 @@ const appstate = require('./appstate')({ db, getSetting, audit, send, err, readJ
 const fcm = require('./fcm').createFcm({ db });
 // AniList metadata search for upload assignment (find ANY anime by name).
 const anilist = require('./anilist');
+const { dedupeHomepageSections } = require('./homepage');
 
 // ---------- employee WhatsApp welcome ----------
 function normalizeMobile(mobile) {
@@ -548,7 +549,7 @@ const server = http.createServer(async (req, res) => {
     if (await automation.handlePublic(req, res, p, q)) return;
     if (p === '/api/public/homepage' && req.method === 'GET') {
       const sections = db.prepare('SELECT * FROM homepage_sections WHERE visible=1 ORDER BY sort_order').all();
-      const out = sections.map((s) => {
+      const raw = sections.map((s) => {
         let items = [];
         if (s.kind === 'hero') {
           items = db.prepare('SELECT * FROM anime WHERE visible=1 AND deleted_at IS NULL AND featured=1 ORDER BY rank,id DESC LIMIT 10').all();
@@ -565,15 +566,24 @@ const server = http.createServer(async (req, res) => {
           WHERE a.visible=1 AND a.deleted_at IS NULL AND e.state='published' GROUP BY a.id ORDER BY MAX(e.updated_at) DESC LIMIT 20`).all();
         else if (s.kind === 'seasonal') items = db.prepare("SELECT * FROM anime WHERE visible=1 AND deleted_at IS NULL AND status='ongoing' ORDER BY id DESC LIMIT 20").all();
         else { const ids = safeJson(s.anime_ids, []); if (ids.length) items = db.prepare(`SELECT * FROM anime WHERE id IN (${ids.map(() => '?').join(',')}) AND visible=1 AND deleted_at IS NULL`).all(...ids); }
-        return { key: s.key, titleAr: s.title_ar, titleEn: s.title_en, kind: s.kind, items: items.map(publicAnime) };
+        return { key: s.key, titleAr: s.title_ar, titleEn: s.title_en, kind: s.kind, items };
       });
+      // One appearance per anime (latest > hero > popular > seasonal >
+      // top_rated > upcoming); auto rows left with <3 distinct items
+      // merge into a single «الأنمي» row instead of repeating the same
+      // lone poster in every row. See src/homepage.js.
+      const out = dedupeHomepageSections(raw)
+        .map((s) => ({ ...s, items: s.items.map(publicAnime) }));
       const announcements = db.prepare("SELECT * FROM announcements WHERE published=1 AND (scheduled_at IS NULL OR scheduled_at<=?) ORDER BY id DESC LIMIT 10").all(now());
       return send(res, 200, { sections: out, announcements,
         settings: { appName: getSetting('app_name', 'NIRAV Anime'), maintenance: getSetting('maintenance_mode', '0') === '1',
           downloadsEnabled: getSetting('downloads_enabled', '1') === '1' } });
     }
     if (p === '/api/public/anime' && req.method === 'GET') {
-      const where = ['visible=1', 'deleted_at IS NULL']; const args = [];
+      // Titleless stub rows are never displayed publicly.
+      const where = ['visible=1', 'deleted_at IS NULL',
+        "(COALESCE(TRIM(title_ar),'')<>'' OR COALESCE(TRIM(title_en),'')<>'' OR COALESCE(TRIM(title_jp),'')<>'' OR COALESCE(TRIM(title_alt),'')<>'')"];
+      const args = [];
       if (q.search) { where.push('(title_ar LIKE ? OR title_en LIKE ? OR title_jp LIKE ? OR title_alt LIKE ?)'); for (let i = 0; i < 4; i++) args.push(`%${q.search}%`); }
       if (q.genre) { where.push('genres LIKE ?'); args.push(`%"${q.genre}"%`); }
       if (q.year) { where.push('year=?'); args.push(parseInt(q.year, 10)); }
@@ -916,6 +926,40 @@ const server = http.createServer(async (req, res) => {
         audit(a, 'anime.create_from_anilist', String(anilistId), 'ok', ip);
         return send(res, 201, { anime: publicAnime(created), created: true });
       }
+      // Auto-fetch real poster/banner from AniList for an existing anime
+      // (by anilist_id, else title search). Owner-uploaded images use the
+      // normal /api/admin/upload + PUT poster_url/banner_url flow.
+      {
+        const mImg = /^\/api\/admin\/anime\/(\d+)\/fetch-images$/.exec(p);
+        if (mImg && req.method === 'POST') {
+          const a = requirePerm(req, res, 'anime'); if (!a) return;
+          const row = db.prepare('SELECT * FROM anime WHERE id=? AND deleted_at IS NULL').get(Number(mImg[1]));
+          if (!row) return err(res, 404, 'الأنمي غير موجود');
+          const b = await readJson(req).catch(() => ({}));
+          try {
+            let media = null;
+            const wantedId = parseInt(b.anilistId || b.anilist_id || row.anilist_id, 10);
+            if (wantedId) media = await anilist.byId(wantedId);
+            if (!media) {
+              const q = row.title_en || row.title_alt || row.title_jp || row.title_ar;
+              const hits = q ? await anilist.search(q) : [];
+              media = hits[0] || null;
+            }
+            if (!media) return err(res, 404, 'ما لقينا هذا الأنمي في AniList — ارفع الصور بنفسك');
+            const r = anilist.toResult(media);
+            db.prepare(`UPDATE anime SET poster_url=COALESCE(?,poster_url),
+              banner_url=COALESCE(?,banner_url), anilist_id=COALESCE(anilist_id,?),
+              updated_at=? WHERE id=?`)
+              .run(r.posterUrl, r.bannerUrl, r.anilistId, now(), row.id);
+            audit(a, 'anime.fetch_images', String(row.id), 'ok', ip);
+            const updated = db.prepare('SELECT * FROM anime WHERE id=?').get(row.id);
+            return send(res, 200, { anime: publicAnime(updated),
+              posterUrl: updated.poster_url, bannerUrl: updated.banner_url });
+          } catch (e) {
+            return err(res, 502, 'تعذّر جلب الصور من AniList حاليًا — جرّب بعد قليل أو ارفعها بنفسك');
+          }
+        }
+      }
       // staff / employee management (super admin only for create/role/permission changes)
       const staffView = (r) => ({ id: r.id, username: r.username, email: r.email, full_name: r.full_name,
         mobile: r.mobile, role: r.role, active: r.active, must_change_password: r.must_change_password,
@@ -1060,10 +1104,15 @@ const server = http.createServer(async (req, res) => {
         if (!Array.isArray(b.items)) return err(res, 400, 'items[] required');
         let created = 0;
         for (const it of b.items.slice(0, 1000)) {
-          db.prepare(`INSERT INTO anime(title_ar,title_en,title_jp,synopsis,year,season,type,genres,studio,rating,episode_count,status,poster_url,banner_url,is_adult,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(it.title_ar || null, it.title_en || null, it.title_jp || null, it.synopsis || null,
+          // Preserve the AniList link + curation flags on import;
+          // dropping anilist_id made real entries look like bare stubs
+          // and broke dedupe against the AniList catalog.
+          db.prepare(`INSERT INTO anime(title_ar,title_en,title_jp,title_alt,synopsis,year,season,type,genres,studio,rating,episode_count,status,poster_url,banner_url,featured,rank,visible,downloads_enabled,anilist_id,is_adult,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(it.title_ar || null, it.title_en || null, it.title_jp || null, it.title_alt || null, it.synopsis || null,
             it.year || null, it.season || null, it.type || 'TV', JSON.stringify(it.genres || []), it.studio || null,
             it.rating || null, it.episode_count || null, it.status || 'ongoing', it.poster_url || null, it.banner_url || null,
+            it.featured ? 1 : 0, it.rank || 0, it.visible === 0 ? 0 : 1,
+            it.downloads_enabled === 0 ? 0 : 1, it.anilist_id || null,
             (it.is_adult || it.isAdult) ? 1 : 0, now(), now());
           created++;
         }
