@@ -121,11 +121,13 @@ const mockLlm = http.createServer((req, res) => {
 
   // SAFE write tool executes directly, no approval card/step
   r = await call('POST', '/api/admin/ai/chat', { messages: [{ role: 'user', content: 'أضف أنمي جديد' }] }, token);
-  check('safe write executes directly (no pending card)',
-    r.status === 200 && r.json.actions.length === 1 && r.json.actions[0].tool === 'create_anime' &&
-    r.json.actions[0].status === 'executed', r.text);
+  check('safe write executes directly (no approval card, executedActions only)',
+    r.status === 200 && r.json.actions.length === 0 && r.json.executedActions.length === 1 &&
+    r.json.executedActions[0].tool === 'create_anime' &&
+    r.json.executedActions[0].status === 'executed' &&
+    r.json.executedActions[0].needsApproval === false, r.text);
   check('reply is plain Arabic, markdown stripped', !r.json.reply.includes('**'), r.json.reply);
-  const actionId = r.json.actions[0].id;
+  const actionId = r.json.executedActions[0].id;
   r = await call('GET', '/api/admin/anime?search=' + encodeURIComponent('اختبار'), undefined, token);
   check('anime in catalog immediately after safe write', r.json.total === 1, r.text);
 
