@@ -71,7 +71,8 @@ async function uploadSnapshot(cfg, file, fetchImpl = fetch) {
   const body = fs.readFileSync(file);
   const hash = crypto.createHash('sha256').update(body).digest('hex');
   const url = objectUrl(cfg);
-  const r = await fetchImpl(url, { method: 'PUT', headers: s3Sign('PUT', url, hash, cfg), body });
+  const r = await fetchImpl(url, { method: 'PUT', headers: s3Sign('PUT', url, hash, cfg), body,
+    signal: AbortSignal.timeout(30000) });
   if (!r.ok) throw new Error('backup upload HTTP ' + r.status);
   return body.length;
 }
@@ -79,7 +80,8 @@ async function uploadSnapshot(cfg, file, fetchImpl = fetch) {
 async function downloadSnapshot(cfg, destFile, fetchImpl = fetch) {
   const url = objectUrl(cfg);
   const emptyHash = crypto.createHash('sha256').update('').digest('hex');
-  const r = await fetchImpl(url, { method: 'GET', headers: s3Sign('GET', url, emptyHash, cfg) });
+  const r = await fetchImpl(url, { method: 'GET', headers: s3Sign('GET', url, emptyHash, cfg),
+    signal: AbortSignal.timeout(10000) });
   // Empty bucket / no snapshot yet: B2 answers 403 (no List permission
   // reveals existence) or 404. Either way: start fresh, never crash.
   if (r.status === 404 || r.status === 403) {

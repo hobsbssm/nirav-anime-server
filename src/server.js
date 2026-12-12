@@ -1032,11 +1032,21 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-if (require.main === module) {
-  server.listen(PORT, () => {
-    console.log(`NIRAV Anime server listening on :${PORT} (data: ${DATA_DIR})`);
-    automation.startScheduler();
+/* Start listening. MUST be called by boot.js: when Render runs
+ * `node src/boot.js`, require.main is boot.js, so the old
+ * `require.main === module` guard alone meant the port never opened
+ * and the process exited early (live incident 2026-12-12). */
+let started = false;
+function start(port = PORT) {
+  if (started || server.listening) return server;
+  started = true;
+  server.listen(port, () => {
+    console.log(`NIRAV Anime server listening on :${port} (data: ${DATA_DIR})`);
+    try { automation.startScheduler(); } catch (e) { console.error('[automation]', e.message); }
   });
+  server.on('error', (e) => console.error('[server] listen error:', e.message));
+  return server;
 }
+if (require.main === module) start();
 try { require('./persistence').startBackups(db, DATA_DIR); } catch (e) { console.error('[persistence]', e.message); }
-module.exports = { server, db, automation, ai, appstate, fcm };
+module.exports = { server, db, automation, ai, appstate, fcm, start };
