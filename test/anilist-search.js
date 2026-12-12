@@ -107,6 +107,20 @@ async function call(method, p, body, token) {
     r.text.includes('id="anilistResults"') && r.text.includes('/api/admin/anilist/search') &&
     r.text.includes('from-anilist') && r.text.includes('كل الأنميات موجودة'), r.status);
 
+  // owner-created anime without images -> auto-fetch by title search
+  r = await call('POST', '/api/admin/anime',
+    { title_en: 'Tongari Boushi no Atelier', status: 'ongoing' }, token);
+  const bareId = r.json.id;
+  check('bare anime has no poster', !r.json.poster_url, r.text);
+  r = await call('POST', `/api/admin/anime/${bareId}/fetch-images`, {}, token);
+  check('fetch-images fills real poster+banner+anilist_id',
+    r.status === 200 && r.json.posterUrl.includes('poster.jpg') &&
+    r.json.bannerUrl.includes('banner.jpg') && r.json.anime.anilist_id === MEDIA.id, r.text);
+  r = await call('GET', '/admin');
+  check('/admin has poster/banner upload + auto-fetch buttons',
+    r.text.includes('رفع ملصق') && r.text.includes('رفع غلاف') &&
+    r.text.includes('جلب الصور تلقائيًا') && r.text.includes('fetch-images'), r.status);
+
   console.log(`\nanilist-search: ${passed} passed, ${failed} failed`);
   server.close(); mock.close();
   process.exit(failed ? 1 : 0);
