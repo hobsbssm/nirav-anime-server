@@ -368,6 +368,21 @@ module.exports = function createAutomation(ctx) {
     }
     if (p === '/api/public/notifications' && req.method === 'GET') {
       const uid = userAuth();
+      // broadcast notifications written by admin (audience all, or followers of a linked anime)
+      const since = q.since || '1970-01-01T00:00:00.000Z';
+      const deviceId = typeof q.deviceId === 'string' && q.deviceId ? q.deviceId.slice(0, 128) : null;
+      const broadcasts = db.prepare(`SELECT n.*,
+          EXISTS(SELECT 1 FROM notification_reads r WHERE r.notification_id=n.id
+            AND ((? IS NOT NULL AND r.user_id=?) OR (? IS NOT NULL AND r.device_id=?))) is_read
+        FROM broadcast_notifications n
+        WHERE n.created_at>? AND (n.audience='all'
+          OR (? IS NOT NULL AND n.audience='followers' AND EXISTS(
+            SELECT 1 FROM user_follows f WHERE f.user_id=? AND f.anime_id=n.anime_id)))
+        ORDER BY n.id DESC LIMIT 100`)
+        .all(uid, uid, deviceId, deviceId, since, uid, uid)
+        .map((n) => ({ id: n.id, title: n.title, body: n.body, imageUrl: n.image_url,
+          animeId: n.anime_id, episodeId: n.episode_id, audience: n.audience,
+          isRead: n.is_read === 1, createdAt: n.created_at }));
       const announcements = db.prepare("SELECT * FROM announcements WHERE published=1 AND (scheduled_at IS NULL OR scheduled_at<=?) ORDER BY id DESC LIMIT 20").all(now());
       let newEpisodes = [];
       if (uid) {
@@ -376,7 +391,7 @@ module.exports = function createAutomation(ctx) {
           WHERE e.state='published' AND EXISTS (SELECT 1 FROM sources s WHERE s.episode_id=e.id AND s.enabled=1)
           ORDER BY e.updated_at DESC LIMIT 50`).all(uid);
       }
-      send(res, 200, { announcements, newEpisodes }); return true;
+      send(res, 200, { broadcasts, announcements, newEpisodes, serverTime: now() }); return true;
     }
     return false;
   }

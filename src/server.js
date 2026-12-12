@@ -69,6 +69,16 @@ CREATE TABLE IF NOT EXISTS audit_log(
   id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER, admin_name TEXT, action TEXT NOT NULL,
   target TEXT, result TEXT DEFAULT 'ok', ip TEXT, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS broadcast_notifications(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT,
+  image_url TEXT, anime_id INTEGER, episode_id INTEGER,
+  audience TEXT NOT NULL DEFAULT 'all', sent_by INTEGER, sent_by_name TEXT,
+  created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notification_reads(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, notification_id INTEGER NOT NULL
+    REFERENCES broadcast_notifications(id) ON DELETE CASCADE,
+  user_id INTEGER, device_id TEXT, read_at TEXT NOT NULL,
+  UNIQUE(notification_id, user_id, device_id));
 CREATE TABLE IF NOT EXISTS login_history(
   id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER, username TEXT, ok INTEGER, ip TEXT, created_at TEXT NOT NULL);
 `);
@@ -96,15 +106,15 @@ const now = () => new Date().toISOString();
 const ROLES = ['super_admin', 'admin', 'anime_manager', 'episode_manager', 'streaming_manager', 'moderator', 'analytics_viewer'];
 const PERMS = {
   super_admin: ['*'],
-  admin: ['dashboard', 'anime', 'episodes', 'sources', 'subtitles', 'homepage', 'announcements', 'users', 'analytics', 'audit', 'settings', 'upload', 'monitoring', 'ai'],
+  admin: ['dashboard', 'anime', 'episodes', 'sources', 'subtitles', 'homepage', 'announcements', 'notifications', 'users', 'analytics', 'audit', 'settings', 'upload', 'monitoring', 'ai'],
   anime_manager: ['dashboard', 'anime', 'homepage', 'ai'],
   episode_manager: ['dashboard', 'episodes', 'subtitles', 'upload', 'ai'],
   streaming_manager: ['dashboard', 'sources', 'subtitles', 'monitoring', 'ai'],
-  moderator: ['dashboard', 'users', 'announcements', 'ai'],
+  moderator: ['dashboard', 'users', 'announcements', 'notifications', 'ai'],
   analytics_viewer: ['dashboard', 'analytics'],
 };
 const ALL_PERMS = ['dashboard', 'anime', 'episodes', 'sources', 'subtitles', 'homepage',
-  'announcements', 'users', 'analytics', 'audit', 'settings', 'upload', 'monitoring', 'ai'];
+  'announcements', 'notifications', 'users', 'analytics', 'audit', 'settings', 'upload', 'monitoring', 'ai'];
 function can(roleOrAdmin, perm) {
   const role = typeof roleOrAdmin === 'string' ? roleOrAdmin : roleOrAdmin.role;
   if (role === 'super_admin') return true;
@@ -487,6 +497,23 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/public/announcements' && req.method === 'GET') {
       return send(res, 200, { items: db.prepare("SELECT * FROM announcements WHERE published=1 AND (scheduled_at IS NULL OR scheduled_at<=?) ORDER BY id DESC LIMIT 50").all(now()) });
     }
+    if (p === '/api/public/notifications/read' && req.method === 'POST') {
+      const b = await readJson(req);
+      const ids = (Array.isArray(b.ids) ? b.ids : []).map((x) => parseInt(x, 10)).filter(Boolean).slice(0, 200);
+      if (!ids.length) return err(res, 400, 'ids[] required');
+      let userId = null;
+      const h = req.headers.authorization || '';
+      if (h.startsWith('Bearer ')) { const pl = verifyJwt(h.slice(7)); if (pl && pl.kind === 'user') userId = pl.sub; }
+      const deviceId = typeof b.deviceId === 'string' && b.deviceId ? b.deviceId.slice(0, 128) : null;
+      if (!userId && !deviceId) return err(res, 400, 'login or deviceId required');
+      const ins = db.prepare('INSERT OR IGNORE INTO notification_reads(notification_id,user_id,device_id,read_at) VALUES(?,?,?,?)');
+      let marked = 0;
+      for (const id of ids) {
+        if (db.prepare('SELECT id FROM broadcast_notifications WHERE id=?').get(id))
+          marked += ins.run(id, userId, userId ? null : deviceId, now()).changes;
+      }
+      return send(res, 200, { ok: true, marked });
+    }
     if (p === '/api/public/events' && req.method === 'POST') {
       const b = await readJson(req);
       const types = ['view', 'stream_start', 'stream_fail', 'download', 'download_fail'];
@@ -832,6 +859,62 @@ const server = http.createServer(async (req, res) => {
           .run(now(), ok ? 1 : 0, ms, ok ? 0 : 1, m[1]);
         audit(a, 'sources.test', m[1], ok ? 'ok' : 'failed', ip);
         return send(res, 200, { ok, status, ms, message });
+      }
+
+      // ---- broadcast notifications to viewer-app users ----
+      const broadcastView = (r) => ({ id: r.id, title: r.title, body: r.body, imageUrl: r.image_url,
+        animeId: r.anime_id, episodeId: r.episode_id, audience: r.audience,
+        sentBy: r.sent_by_name, createdAt: r.created_at,
+        readCount: r.read_count !== undefined ? r.read_count : undefined });
+      if (p === '/api/admin/notifications/broadcast' && req.method === 'POST') {
+        const a = requirePerm(req, res, 'notifications'); if (!a) return;
+        const b = await readJson(req);
+        const title = typeof b.title === 'string' ? b.title.trim() : '';
+        const body = typeof b.body === 'string' ? b.body.trim() : '';
+        if (!title) return err(res, 400, 'title required');
+        if (title.length > 200 || body.length > 2000) return err(res, 400, 'title/body too long');
+        const audience = b.audience === 'followers' ? 'followers' : 'all';
+        const animeId = b.animeId ? parseInt(b.animeId, 10) : (b.deepLink && b.deepLink.animeId ? parseInt(b.deepLink.animeId, 10) : null);
+        const episodeId = b.episodeId ? parseInt(b.episodeId, 10) : (b.deepLink && b.deepLink.episodeId ? parseInt(b.deepLink.episodeId, 10) : null);
+        if (audience === 'followers' && !animeId) return err(res, 400, 'followers audience requires animeId');
+        if (animeId && !db.prepare('SELECT id FROM anime WHERE id=? AND deleted_at IS NULL').get(animeId))
+          return err(res, 400, 'anime not found');
+        if (episodeId && !db.prepare('SELECT id FROM episodes WHERE id=?').get(episodeId))
+          return err(res, 400, 'episode not found');
+        const imageUrl = typeof b.imageUrl === 'string' && /^https?:\/\//.test(b.imageUrl) ? b.imageUrl.slice(0, 1000) : null;
+        const info = db.prepare(`INSERT INTO broadcast_notifications(title,body,image_url,anime_id,episode_id,audience,sent_by,sent_by_name,created_at)
+          VALUES(?,?,?,?,?,?,?,?,?)`).run(title, body || null, imageUrl, animeId || null, episodeId || null,
+          audience, a.id, a.username, now());
+        audit(a, 'notifications.broadcast', `${info.lastInsertRowid}:${audience}`, 'ok', ip);
+        const row = db.prepare('SELECT * FROM broadcast_notifications WHERE id=?').get(info.lastInsertRowid);
+        return send(res, 201, { ok: true, notification: broadcastView(row) });
+      }
+      if (p === '/api/admin/notifications/broadcasts' && req.method === 'GET') {
+        const a = requirePerm(req, res, 'notifications'); if (!a) return;
+        const rows = db.prepare(`SELECT n.*, (SELECT COUNT(*) FROM notification_reads r WHERE r.notification_id=n.id) read_count
+          FROM broadcast_notifications n ORDER BY n.id DESC LIMIT 100`).all();
+        return send(res, 200, { items: rows.map(broadcastView) });
+      }
+      m = /^\/api\/admin\/notifications\/broadcasts\/(\d+)\/resend$/.exec(p);
+      if (m && req.method === 'POST') {
+        const a = requirePerm(req, res, 'notifications'); if (!a) return;
+        const src = db.prepare('SELECT * FROM broadcast_notifications WHERE id=?').get(m[1]);
+        if (!src) return err(res, 404, 'not found');
+        const info = db.prepare(`INSERT INTO broadcast_notifications(title,body,image_url,anime_id,episode_id,audience,sent_by,sent_by_name,created_at)
+          VALUES(?,?,?,?,?,?,?,?,?)`).run(src.title, src.body, src.image_url, src.anime_id, src.episode_id,
+          src.audience, a.id, a.username, now());
+        audit(a, 'notifications.broadcast.resend', `${m[1]}->${info.lastInsertRowid}`, 'ok', ip);
+        const row = db.prepare('SELECT * FROM broadcast_notifications WHERE id=?').get(info.lastInsertRowid);
+        return send(res, 201, { ok: true, notification: broadcastView(row) });
+      }
+      m = /^\/api\/admin\/notifications\/broadcasts\/(\d+)$/.exec(p);
+      if (m && req.method === 'DELETE') {
+        const a = requirePerm(req, res, 'notifications'); if (!a) return;
+        db.prepare('DELETE FROM notification_reads WHERE notification_id=?').run(m[1]);
+        const info = db.prepare('DELETE FROM broadcast_notifications WHERE id=?').run(m[1]);
+        if (!info.changes) return err(res, 404, 'not found');
+        audit(a, 'notifications.broadcast.delete', m[1], 'ok', ip);
+        return send(res, 200, { ok: true });
       }
 
       // generic CRUD routes
