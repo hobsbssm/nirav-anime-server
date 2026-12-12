@@ -35,7 +35,7 @@ function providerConfig() {
   const base = (process.env.AI_BASE_URL || '').replace(/\/$/, '');
   const key = process.env.AI_API_KEY || '';
   if (base && key) return { provider: 'openai-compatible', baseUrl: base, apiKey: key, model: process.env.AI_MODEL || 'meta-llama/llama-3.3-70b-instruct:free' };
-  if (process.env.GEMINI_API_KEY) return { provider: 'gemini', apiKey: process.env.GEMINI_API_KEY, model: process.env.AI_MODEL || 'gemini-2.5-flash' };
+  if (process.env.GEMINI_API_KEY) return { provider: 'gemini', apiKey: process.env.GEMINI_API_KEY, model: process.env.AI_MODEL || 'gemini-3.5-flash-lite' };
   return null;
 }
 
@@ -405,7 +405,7 @@ module.exports = function createAi(ctx) {
     }
     return { type: 'OBJECT', properties: props, required };
   }
-  async function callGemini(cfg, messages) {
+  async function callGemini(cfg, messages, model = cfg.model) {
     const contents = [];
     for (const m of messages) {
       if (m.role === 'system') continue;
@@ -422,7 +422,7 @@ module.exports = function createAi(ctx) {
       }
     }
     const r = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${cfg.model}:generateContent?key=${cfg.apiKey}`, {
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${cfg.apiKey}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
@@ -432,7 +432,12 @@ module.exports = function createAi(ctx) {
           generationConfig: { temperature: 0.4 },
         }) });
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(`Gemini HTTP ${r.status}: ${JSON.stringify(data).slice(0, 200)}`);
+    if (!r.ok) {
+      const e = new Error(`Gemini HTTP ${r.status}`);
+      e.status = r.status;
+      e.detail = JSON.stringify(data).slice(0, 500);
+      throw e;
+    }
     const parts = (data.candidates && data.candidates[0] && data.candidates[0].content &&
       data.candidates[0].content.parts) || [];
     return {
@@ -441,8 +446,31 @@ module.exports = function createAi(ctx) {
         id: `gemini-${Date.now()}-${i}`, name: p.functionCall.name, args: p.functionCall.args || {} })),
     };
   }
+  // Gemini retires models for new users without notice (live incident
+  // 2026-12-12: gemini-2.5-flash 404). On model-unavailable, retry the
+  // model Google suggests in its error, then a static fallback chain.
+  const GEMINI_FALLBACKS = ['gemini-3.5-flash-lite', 'gemini-3.5-flash',
+    'gemini-2.5-flash-lite', 'gemini-2.0-flash-lite', 'gemini-2.0-flash'];
+  async function callGeminiWithFallback(cfg, messages) {
+    const tried = new Set();
+    let model = cfg.model;
+    for (;;) {
+      tried.add(model);
+      try { return await callGemini(cfg, messages, model); }
+      catch (e) {
+        const unavailable = e.status === 404 ||
+          /no longer available|not found|not supported/i.test(e.detail || '');
+        if (!unavailable) throw e;
+        const suggested = /models\/([a-z0-9.\-]+)/i.exec(e.detail || '');
+        const next = (suggested && !tried.has(suggested[1]) && suggested[1]) ||
+          GEMINI_FALLBACKS.find((m) => !tried.has(m));
+        if (!next) throw e;
+        model = next;
+      }
+    }
+  }
   const callLlm = (cfg, messages) =>
-    cfg.provider === 'gemini' ? callGemini(cfg, messages) : callOpenAiCompatible(cfg, messages);
+    cfg.provider === 'gemini' ? callGeminiWithFallback(cfg, messages) : callOpenAiCompatible(cfg, messages);
 
   const SETUP = {
     configured: false,
@@ -513,7 +541,12 @@ module.exports = function createAi(ctx) {
         send(res, 200, { reply: 'نفّذت عدة خطوات — راجع بطاقات الإجراءات إن وجدت، وكلّمني لو تبغى أكمّل.', actions: proposed });
       } catch (e) {
         audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'failed', ip);
-        err(res, 502, 'تعذّر الوصول لمزوّد الذكاء الاصطناعي: ' + String(e.message || e).slice(0, 200));
+        const friendly = e.status === 429
+          ? 'المساعد وصل لحد الاستخدام المجاني مؤقتًا — انتظر قليلًا وحاول من جديد'
+          : e.status === 404
+            ? 'نموذج الذكاء الاصطناعي غير متاح حاليًا — جرّبنا البدائل، حاول بعد قليل'
+            : 'تعذّر الوصول لمزوّد الذكاء الاصطناعي حاليًا — حاول من جديد بعد قليل';
+        err(res, 502, friendly);
       }
       return true;
     }

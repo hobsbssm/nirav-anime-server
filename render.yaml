@@ -7,7 +7,7 @@ services:
     runtime: node
     plan: free
     buildCommand: ""
-    startCommand: node src/server.js
+    startCommand: node src/boot.js
     healthCheckPath: /api/health
     envVars:
       - key: NODE_VERSION
@@ -24,6 +24,12 @@ services:
       - key: S3_ACCESS_KEY_ID
         sync: false
       - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      # Permanent DB backup to owner's R2/S3 (free) — set endpoint+bucket
+      # to survive redeploys; inert until set:
+      - key: BACKUP_S3_ENDPOINT
+        sync: false
+      - key: BACKUP_S3_BUCKET
         sync: false
       - key: INGEST_WEBHOOK_SECRET
         sync: false

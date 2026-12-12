@@ -1,1 +1,13 @@
-{"description":"NIRAV Anime backend — owner library platform (zero dependencies, Node >= 22)","engines":{"node":">=22"},"main":"src/server.js","name":"nirav-anime-server","scripts":{"start":"node src/server.js","test":"node test/smoke.js"},"version":"1.0.0"}
+{
+  "description": "NIRAV Anime backend \u2014 owner library platform (zero dependencies, Node >= 22)",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "src/boot.js",
+  "name": "nirav-anime-server",
+  "scripts": {
+    "start": "node src/boot.js",
+    "test": "node test/smoke.js"
+  },
+  "version": "1.0.0"
+}

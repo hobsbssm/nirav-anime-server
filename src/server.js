@@ -959,4 +959,5 @@ if (require.main === module) {
     automation.startScheduler();
   });
 }
+try { require('./persistence').startBackups(db, DATA_DIR); } catch (e) { console.error('[persistence]', e.message); }
 module.exports = { server, db, automation, ai, appstate };
