@@ -1,0 +1,563 @@
+'use strict';
+/*
+ * NIRAV Anime — «مساعد نيراف الذكي» (admin AI assistant).
+ * Purely additive: does not alter automation, CRUD, RBAC, or public API.
+ *
+ * Provider via server env only (never in the APK, never in the repo):
+ *   GEMINI_API_KEY            -> Google Gemini (free tier, recommended default)
+ *   AI_BASE_URL + AI_API_KEY  -> any OpenAI-compatible endpoint
+ *                                (OpenRouter / Ollama-compatible hosts = open-source models)
+ *   AI_MODEL                  -> model name override
+ * No key configured -> honest setup-needed state, no fake replies.
+ *
+ * Safety by design:
+ *   - No tool can fetch episode files or stream URLs from the web.
+ *   - Web search is metadata/info only; piracy requests are refused
+ *     deterministically before the model is even called.
+ *   - Read tools execute directly; every write becomes a proposed action
+ *     the owner must approve in the admin UI before it is applied.
+ *   - Every AI chat / proposal / executed action is audit-logged.
+ */
+
+const SYSTEM_PROMPT = `أنت «مساعد نيراف الذكي»، مساعد إدارة منصة NIRAV Anime الخاص بصاحب المنصة.
+تتحدث بالعربية (وتفهم الإنجليزية)، وتساعد في: إدارة الكتالوج، إضافة الأنمي والحلقات، ترتيب الصفحة الرئيسية، البحث في AniList والويب عن المعلومات، متابعة الحلقات الناقصة، الإحصائيات، وحالة الأتمتة.
+قواعد صارمة:
+- المنصة تدير مكتبة المالك ومصادره المصرحة فقط. لا تبحث أبدًا عن حلقات أو روابط مشاهدة/تنزيل مقرصنة، ولا تقترح مواقع قرصنة، وارفض أي طلب من هذا النوع بلطف مع عرض البديل القانوني (مصادر المالك، مجلده السحابي، الأتمتة).
+- بحث الويب للمعلومات والبيانات الوصفية فقط (أخبار، مواعيد، معلومات عن أنمي)، واذكر مصادرك.
+- أي تعديل (إضافة/تحديث/نشر) يتحول لبطاقة إجراء تحتاج موافقة المالك — أخبره أن يراجع البطاقة ويوافق.
+- لا تخترع بيانات: إذا لم تجد معلومة من الأدوات، قل ذلك بصراحة.
+- كن مختصرًا وعمليًا، واستخدم الأدوات بدل التخمين.`;
+
+const PIRACY_RE = /(قرصنة|مقرصن|مهكّر|مهكر|تورنت|torrent|pirat|سرقة الحلقات|اسرق|روابط مشاهدة مجانية|مواقع مشاهدة مجانية|نزّ?ل (لي )?(الحلقة|الحلقات) من (موقع|النت|الإنترنت)|جيب (لي )?(الحلقة|الحلقات) من (موقع|النت)|ابحث عن (رابط|سيرفر) (مشاهدة|بث) مجاني)/i;
+const REFUSAL_AR = 'هذا ما أقدر أسويه يا صاحب المنصة 🙂 أنا مساعدك لإدارة مكتبتك ومصادرك المصرحة — ما أبحث عن حلقات أو روابط مقرصنة ولا أجلبها. اللي أقدر أسويه فورًا: أتحقق من الحلقات الناقصة، أزامن مواعيد AniList، أسحب تلقائيًا من مجلدك السحابي إذا رفعْت الحلقة هناك، أو أضيف مصدرًا من مصادرّك أنت. تبغى أبدأ بأي وحدة؟';
+
+function providerConfig() {
+  const base = (process.env.AI_BASE_URL || '').replace(/\/$/, '');
+  const key = process.env.AI_API_KEY || '';
+  if (base && key) return { provider: 'openai-compatible', baseUrl: base, apiKey: key, model: process.env.AI_MODEL || 'meta-llama/llama-3.3-70b-instruct:free' };
+  if (process.env.GEMINI_API_KEY) return { provider: 'gemini', apiKey: process.env.GEMINI_API_KEY, model: process.env.AI_MODEL || 'gemini-2.5-flash' };
+  return null;
+}
+
+module.exports = function createAi(ctx) {
+  const { db, now, audit, send, err, readJson, requirePerm, can, dashboardData, automation, getSetting } = ctx;
+
+  db.exec(`CREATE TABLE IF NOT EXISTS ai_actions(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER NOT NULL, tool TEXT NOT NULL,
+    args_json TEXT NOT NULL, summary TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+    result_json TEXT, created_at TEXT NOT NULL, decided_at TEXT)`);
+
+  const chatRate = new Map(); // adminId -> [timestamps]
+  function rateLimited(adminId) {
+    const t = Date.now();
+    const arr = (chatRate.get(adminId) || []).filter((x) => t - x < 3600e3);
+    chatRate.set(adminId, arr);
+    return arr.length >= 60;
+  }
+
+  // ---------- AniList (metadata only) ----------
+  async function anilist(query, variables) {
+    const r = await fetch('https://graphql.anilist.co', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ query, variables }),
+    });
+    if (!r.ok) throw new Error(`AniList HTTP ${r.status}`);
+    const data = await r.json();
+    if (data.errors) throw new Error('AniList: ' + data.errors.map((e) => e.message).join('; '));
+    return data.data;
+  }
+  const MEDIA_FIELDS = `id title{romaji english native} description(asHtml:false) season seasonYear
+    format status episodes duration genres averageScore studios(isMain:true){nodes{name}}
+    coverImage{extraLarge large} bannerImage nextAiringEpisode{episode airingAt}`;
+  async function anilistSearch(q) {
+    const data = await anilist(
+      `query($s:String){Page(perPage:8){media(search:$s,type:ANIME,sort:SEARCH_MATCH){${MEDIA_FIELDS}}}}`, { s: q });
+    return data.Page.media;
+  }
+  async function anilistById(id) {
+    const data = await anilist(`query($id:Int){Media(id:$id,type:ANIME){${MEDIA_FIELDS}}}`, { id });
+    return data.Media;
+  }
+  const stripHtml = (s) => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 2000);
+  function anilistToAnimeRow(m, titleAr) {
+    return {
+      title_ar: titleAr || null,
+      title_en: m.title.english || m.title.romaji || null,
+      title_jp: m.title.native || null,
+      title_alt: m.title.romaji || null,
+      synopsis: stripHtml(m.description) || null,
+      year: m.seasonYear || null,
+      season: m.season ? m.season.toLowerCase() : null,
+      type: m.format || 'TV',
+      genres: JSON.stringify(m.genres || []),
+      studio: (m.studios && m.studios.nodes[0] && m.studios.nodes[0].name) || null,
+      rating: m.averageScore ? m.averageScore / 10 : null,
+      episode_count: m.episodes || null,
+      status: m.status === 'RELEASING' ? 'ongoing' : m.status === 'NOT_YET_RELEASED' ? 'upcoming' : 'completed',
+      poster_url: (m.coverImage && (m.coverImage.extraLarge || m.coverImage.large)) || null,
+      banner_url: m.bannerImage || null,
+      anilist_id: m.id,
+    };
+  }
+
+  // ---------- web search (metadata/info only) ----------
+  async function webSearch(q) {
+    if (PIRACY_RE.test(q)) return { refused: true, message: REFUSAL_AR };
+    const r = await fetch('https://html.duckduckgo.com/html/?q=' + encodeURIComponent(q), {
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; NIRAV-Anime-Admin/1.1)' },
+    });
+    if (!r.ok) throw new Error(`search HTTP ${r.status}`);
+    const html = await r.text();
+    const results = [];
+    const re = /<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g;
+    let m;
+    while ((m = re.exec(html)) && results.length < 5) {
+      let url = m[1].replace(/&amp;/g, '&');
+      const uddg = /[?&]uddg=([^&]+)/.exec(url);
+      if (uddg) url = decodeURIComponent(uddg[1]);
+      results.push({ title: stripHtml(m[2]), url, snippet: stripHtml(m[3]).slice(0, 300) });
+    }
+    return { query: q, results, note: 'نتائج بحث معلوماتية — اذكر المصادر للمستخدم' };
+  }
+
+  // ---------- tools ----------
+  // perm: RBAC permission required. write: true -> proposed action + owner confirm.
+  const TOOLS = {
+    search_anilist: { perm: 'anime', write: false,
+      desc: 'Search AniList anime metadata by title (Arabic/English/Japanese/romaji). Returns id, titles, year, episodes, rating.',
+      params: { query: { type: 'string' } }, required: ['query'],
+      run: async (a) => (await anilistSearch(a.query)).map((m) => ({
+        anilist_id: m.id, title_en: m.title.english, title_romaji: m.title.romaji, title_jp: m.title.native,
+        year: m.seasonYear, season: m.season, format: m.format, status: m.status,
+        episodes: m.episodes, rating: m.averageScore ? m.averageScore / 10 : null, genres: m.genres })) },
+    list_anime: { perm: 'anime', write: false,
+      desc: 'List/search anime already in the owner catalog.',
+      params: { search: { type: 'string' }, limit: { type: 'integer' } }, required: [],
+      run: async (a) => db.prepare(`SELECT id,title_ar,title_en,year,status,featured,visible,anilist_id,
+          (SELECT COUNT(*) FROM episodes e WHERE e.anime_id=anime.id) episode_rows
+        FROM anime WHERE deleted_at IS NULL ${a.search ? 'AND (title_ar LIKE ? OR title_en LIKE ? OR title_jp LIKE ?)' : ''}
+        ORDER BY rank ASC, id DESC LIMIT ?`)
+        .all(...(a.search ? [`%${a.search}%`, `%${a.search}%`, `%${a.search}%`] : []), Math.min(a.limit || 20, 100)) },
+    list_episodes: { perm: 'episodes', write: false,
+      desc: 'List episodes of a catalog anime with state and source count.',
+      params: { anime_id: { type: 'integer' } }, required: ['anime_id'],
+      run: async (a) => db.prepare(`SELECT e.id,e.number,e.title,e.state,e.release_date,
+          (SELECT COUNT(*) FROM sources s WHERE s.episode_id=e.id AND s.enabled=1) sources
+        FROM episodes e WHERE e.anime_id=? ORDER BY e.number LIMIT 200`).all(a.anime_id) },
+    missing_episodes: { perm: 'episodes', write: false,
+      desc: 'Report episodes awaiting an owner source (pending_source / review / published without sources).',
+      params: {}, required: [],
+      run: async () => ({
+        pendingSource: db.prepare(`SELECT e.id,e.number,a.title_ar,a.title_en FROM episodes e JOIN anime a ON a.id=e.anime_id
+          WHERE e.state='pending_source' ORDER BY e.id DESC LIMIT 50`).all(),
+        awaitingReview: db.prepare(`SELECT e.id,e.number,a.title_ar,a.title_en FROM episodes e JOIN anime a ON a.id=e.anime_id
+          WHERE e.state='review' ORDER BY e.id DESC LIMIT 50`).all(),
+        publishedNoSource: db.prepare(`SELECT e.id,e.number,a.title_ar,a.title_en FROM episodes e JOIN anime a ON a.id=e.anime_id
+          WHERE e.state='published' AND NOT EXISTS(SELECT 1 FROM sources s WHERE s.episode_id=e.id AND s.enabled=1)
+          ORDER BY e.id DESC LIMIT 50`).all(),
+      }) },
+    stats_summary: { perm: 'dashboard', write: false,
+      desc: 'Real platform statistics summary (users, catalog, streams, downloads, failures).',
+      params: {}, required: [],
+      run: async () => { const d = dashboardData(); delete d.dailyActive; return d; } },
+    schedule_check: { perm: 'episodes', write: false,
+      desc: 'Upcoming/scheduled episodes and recent release dates from the catalog.',
+      params: {}, required: [],
+      run: async () => db.prepare(`SELECT e.number,e.state,e.release_date,e.scheduled_at,a.title_ar,a.title_en
+        FROM episodes e JOIN anime a ON a.id=e.anime_id
+        WHERE e.state IN ('scheduled','pending_source') OR e.release_date >= date('now','-7 days')
+        ORDER BY COALESCE(e.scheduled_at,e.release_date) ASC LIMIT 50`).all() },
+    automation_status: { perm: 'dashboard', write: false,
+      desc: 'Automation status: AniList sync, ingest sources, auto-publish, recent logs, unread notifications.',
+      params: {}, required: [],
+      run: async () => ({
+        anilistSyncEnabled: getSetting('anilist_sync_enabled', '1') === '1',
+        autoPublish: getSetting('auto_publish', '1') === '1',
+        ingestSources: db.prepare('SELECT id,kind,name,enabled,last_poll_at,last_status FROM ingest_sources').all(),
+        recentLogs: db.prepare('SELECT job,ok,detail,created_at FROM sync_log ORDER BY id DESC LIMIT 10').all(),
+        unreadNotifications: db.prepare('SELECT COUNT(*) c FROM admin_notifications WHERE is_read=0').get().c,
+      }) },
+    web_search: { perm: 'dashboard', write: false,
+      desc: 'Search the web for anime INFORMATION only (news, dates, facts). Never for episode files or watch/download links.',
+      params: { query: { type: 'string' } }, required: ['query'],
+      run: async (a) => webSearch(a.query) },
+    test_source: { perm: 'sources', write: false,
+      desc: 'Run a real availability test on one of the owner\'s configured sources.',
+      params: { source_id: { type: 'integer' } }, required: ['source_id'],
+      run: async (a, admin, ip) => {
+        const s = db.prepare('SELECT * FROM sources WHERE id=?').get(a.source_id);
+        if (!s) throw new Error('source not found');
+        const started = Date.now(); let ok = false, status = 0;
+        try {
+          const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 10000);
+          const r = await fetch(s.url, { method: 'GET', headers: { Range: 'bytes=0-1023' }, signal: ctrl.signal, redirect: 'follow' });
+          clearTimeout(timer); status = r.status; ok = r.status >= 200 && r.status < 400;
+          if (r.body) { try { await r.body.cancel(); } catch {} }
+        } catch {}
+        const ms = Date.now() - started;
+        db.prepare('UPDATE sources SET last_test_at=?, last_test_ok=?, last_test_ms=?, fail_count=fail_count+? WHERE id=?')
+          .run(now(), ok ? 1 : 0, ms, ok ? 0 : 1, a.source_id);
+        audit(admin, 'ai.tool.test_source', String(a.source_id), ok ? 'ok' : 'failed', ip);
+        return { source_id: a.source_id, server_name: s.server_name, ok, status, ms };
+      } },
+
+    // ---- write tools: proposed actions, owner confirms ----
+    create_anime_from_anilist: { perm: 'anime', write: true,
+      desc: 'Add an anime to the catalog with metadata auto-filled from AniList (titles, synopsis, genres, poster, episode count).',
+      params: { anilist_id: { type: 'integer' }, title_ar: { type: 'string' } }, required: ['anilist_id'],
+      prepare: async (a) => {
+        const existing = db.prepare('SELECT id,title_en FROM anime WHERE anilist_id=? AND deleted_at IS NULL').get(a.anilist_id);
+        if (existing) throw new Error(`هذا الأنمي موجود أصلًا في الكتالوج (رقم ${existing.id}: ${existing.title_en || ''})`);
+        const m = await anilistById(a.anilist_id);
+        if (!m) throw new Error('لم أجد هذا الرقم في AniList');
+        const row = anilistToAnimeRow(m, a.title_ar);
+        return { args: { ...a, _row: row },
+          summary: `إضافة أنمي «${row.title_en || row.title_alt}» (${row.year || '؟'}، ${row.episode_count || '؟'} حلقة) ببيانات AniList الكاملة` };
+      },
+      execute: async (a) => {
+        const row = a._row; const cols = Object.keys(row);
+        const info = db.prepare(`INSERT INTO anime(${cols.join(',')},created_at,updated_at)
+          VALUES(${cols.map(() => '?').join(',')},?,?)`).run(...cols.map((c) => row[c]), now(), now());
+        return { anime_id: Number(info.lastInsertRowid), title_en: row.title_en };
+      } },
+    create_anime: { perm: 'anime', write: true,
+      desc: 'Create a catalog anime manually from given fields.',
+      params: { title_ar: { type: 'string' }, title_en: { type: 'string' }, synopsis: { type: 'string' },
+        year: { type: 'integer' }, genres: { type: 'array', items: { type: 'string' } },
+        episode_count: { type: 'integer' }, status: { type: 'string' } }, required: [],
+      prepare: async (a) => {
+        if (!a.title_ar && !a.title_en) throw new Error('يلزم عنوان عربي أو إنجليزي على الأقل');
+        return { args: a, summary: `إنشاء أنمي «${a.title_ar || a.title_en}» يدويًا` };
+      },
+      execute: async (a) => {
+        const info = db.prepare(`INSERT INTO anime(title_ar,title_en,synopsis,year,genres,episode_count,status,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?)`).run(a.title_ar || null, a.title_en || null, a.synopsis || null, a.year || null,
+          JSON.stringify(a.genres || []), a.episode_count || null, a.status || 'ongoing', now(), now());
+        return { anime_id: Number(info.lastInsertRowid) };
+      } },
+    update_anime: { perm: 'anime', write: true,
+      desc: 'Update catalog anime fields (titles, synopsis, status, featured, visible, rank…).',
+      params: { id: { type: 'integer' }, title_ar: { type: 'string' }, title_en: { type: 'string' },
+        synopsis: { type: 'string' }, status: { type: 'string' }, featured: { type: 'integer' },
+        visible: { type: 'integer' }, rank: { type: 'integer' } }, required: ['id'],
+      prepare: async (a) => {
+        const row = db.prepare('SELECT title_ar,title_en FROM anime WHERE id=? AND deleted_at IS NULL').get(a.id);
+        if (!row) throw new Error('الأنمي غير موجود');
+        const fields = Object.keys(a).filter((k) => k !== 'id');
+        if (!fields.length) throw new Error('لا حقول للتحديث');
+        return { args: a, summary: `تحديث «${row.title_ar || row.title_en}»: ${fields.join('، ')}` };
+      },
+      execute: async (a) => {
+        const allowed = ['title_ar', 'title_en', 'synopsis', 'status', 'featured', 'visible', 'rank'];
+        const cols = allowed.filter((f) => a[f] !== undefined);
+        db.prepare(`UPDATE anime SET ${cols.map((c) => `${c}=?`).join(',')},updated_at=? WHERE id=?`)
+          .run(...cols.map((c) => a[c]), now(), a.id);
+        return { anime_id: a.id, updated: cols };
+      } },
+    create_episodes_bulk: { perm: 'episodes', write: true,
+      desc: 'Create a range of episode rows for an anime (skips existing numbers).',
+      params: { anime_id: { type: 'integer' }, from: { type: 'integer' }, to: { type: 'integer' },
+        state: { type: 'string' } }, required: ['anime_id', 'from', 'to'],
+      prepare: async (a) => {
+        const row = db.prepare('SELECT title_ar,title_en FROM anime WHERE id=? AND deleted_at IS NULL').get(a.anime_id);
+        if (!row) throw new Error('الأنمي غير موجود');
+        if (a.to < a.from || a.to - a.from > 500) throw new Error('نطاق غير صالح (حد أقصى 500)');
+        return { args: a, summary: `إنشاء حلقات ${a.from}–${a.to} لأنمي «${row.title_ar || row.title_en}»` };
+      },
+      execute: async (a) => {
+        let created = 0;
+        for (let n = a.from; n <= a.to; n++) {
+          if (!db.prepare('SELECT id FROM episodes WHERE anime_id=? AND number=?').get(a.anime_id, n)) {
+            db.prepare('INSERT INTO episodes(anime_id,number,state,created_at,updated_at) VALUES(?,?,?,?,?)')
+              .run(a.anime_id, n, a.state || 'pending_source', now(), now());
+            created++;
+          }
+        }
+        return { created };
+      } },
+    attach_source: { perm: 'sources', write: true,
+      desc: 'Attach one of the OWNER\'s authorized sources (his server/storage URL) to an episode.',
+      params: { episode_id: { type: 'integer' }, server_name: { type: 'string' }, url: { type: 'string' },
+        quality: { type: 'string' }, kind: { type: 'string' } }, required: ['episode_id', 'server_name', 'url'],
+      prepare: async (a) => {
+        if (!/^https?:\/\//i.test(a.url || '')) throw new Error('الرابط غير صالح');
+        const ep = db.prepare(`SELECT e.number,a.title_ar,a.title_en FROM episodes e JOIN anime a ON a.id=e.anime_id WHERE e.id=?`).get(a.episode_id);
+        if (!ep) throw new Error('الحلقة غير موجودة');
+        return { args: a, summary: `ربط مصدر «${a.server_name}» (${a.quality || '720p'}) بحلقة ${ep.number} من «${ep.title_ar || ep.title_en}»` };
+      },
+      execute: async (a) => {
+        const kind = a.kind || (/\.m3u8(\?|$)/i.test(a.url) ? 'hls' : /\.mpd(\?|$)/i.test(a.url) ? 'dash' : 'direct');
+        const info = db.prepare(`INSERT INTO sources(episode_id,server_name,url,kind,quality,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?)`).run(a.episode_id, a.server_name, a.url, kind, a.quality || '720p', now(), now());
+        db.prepare("UPDATE episodes SET state='published',updated_at=? WHERE id=? AND state IN ('pending_source','review')")
+          .run(now(), a.episode_id);
+        return { source_id: Number(info.lastInsertRowid) };
+      } },
+    set_featured: { perm: 'homepage', write: true,
+      desc: 'Feature/unfeature an anime on the homepage hero.',
+      params: { anime_id: { type: 'integer' }, featured: { type: 'integer' } }, required: ['anime_id', 'featured'],
+      prepare: async (a) => {
+        const row = db.prepare('SELECT title_ar,title_en FROM anime WHERE id=? AND deleted_at IS NULL').get(a.anime_id);
+        if (!row) throw new Error('الأنمي غير موجود');
+        return { args: a, summary: `${a.featured ? 'تمييز' : 'إلغاء تمييز'} «${row.title_ar || row.title_en}» في الصفحة الرئيسية` };
+      },
+      execute: async (a) => {
+        db.prepare('UPDATE anime SET featured=?,updated_at=? WHERE id=?').run(a.featured ? 1 : 0, now(), a.anime_id);
+        return { anime_id: a.anime_id, featured: a.featured ? 1 : 0 };
+      } },
+    homepage_section_update: { perm: 'homepage', write: true,
+      desc: 'Update a homepage section (anime list order, visibility, sort order) by section key.',
+      params: { key: { type: 'string' }, anime_ids: { type: 'array', items: { type: 'integer' } },
+        visible: { type: 'integer' }, sort_order: { type: 'integer' } }, required: ['key'],
+      prepare: async (a) => {
+        const s = db.prepare('SELECT title_ar FROM homepage_sections WHERE key=?').get(a.key);
+        if (!s) throw new Error('القسم غير موجود');
+        return { args: a, summary: `ترتيب قسم «${s.title_ar || a.key}» في الصفحة الرئيسية` };
+      },
+      execute: async (a) => {
+        const sets = []; const vals = [];
+        if (a.anime_ids !== undefined) { sets.push('anime_ids=?'); vals.push(JSON.stringify(a.anime_ids)); }
+        if (a.visible !== undefined) { sets.push('visible=?'); vals.push(a.visible ? 1 : 0); }
+        if (a.sort_order !== undefined) { sets.push('sort_order=?'); vals.push(a.sort_order); }
+        if (!sets.length) throw new Error('لا تغييرات');
+        db.prepare(`UPDATE homepage_sections SET ${sets.join(',')} WHERE key=?`).run(...vals, a.key);
+        return { key: a.key };
+      } },
+    draft_announcement: { perm: 'announcements', write: true,
+      desc: 'Draft an announcement (created unpublished; owner publishes from announcements screen).',
+      params: { title: { type: 'string' }, body: { type: 'string' }, kind: { type: 'string' } },
+      required: ['title'],
+      prepare: async (a) => ({ args: a, summary: `مسودة إعلان: «${a.title}»` }),
+      execute: async (a) => {
+        const info = db.prepare(`INSERT INTO announcements(kind,title,body,published,created_at) VALUES(?,?,?,0,?)`)
+          .run(a.kind || 'general', a.title, a.body || null, now());
+        return { announcement_id: Number(info.lastInsertRowid), published: 0 };
+      } },
+    run_automation_sync: { perm: 'dashboard', write: true,
+      desc: 'Run an automation job now: anilist (airing sync), ingest (owner cloud folders), scheduled (publish due).',
+      params: { job: { type: 'string' } }, required: ['job'],
+      prepare: async (a) => {
+        if (!['anilist', 'ingest', 'scheduled'].includes(a.job)) throw new Error('وظيفة غير معروفة');
+        const names = { anilist: 'مزامنة مواعيد AniList', ingest: 'سحب مجلداتك السحابية', scheduled: 'نشر المجدول' };
+        return { args: a, summary: `تشغيل الأتمتة الآن: ${names[a.job]}` };
+      },
+      execute: async (a) => {
+        if (a.job === 'anilist') return automation.runAniListSync();
+        if (a.job === 'ingest') return automation.runIngest();
+        return automation.runScheduledPublish();
+      } },
+  };
+
+  function toolSchemas() {
+    return Object.entries(TOOLS).map(([name, t]) => ({
+      type: 'function',
+      function: { name, description: t.desc,
+        parameters: { type: 'object', properties: t.params, required: t.required } },
+    }));
+  }
+
+  async function executeTool(name, args, admin, ip, proposed) {
+    const tool = TOOLS[name];
+    if (!tool) return { error: `unknown tool ${name}` };
+    if (!can(admin.role, tool.perm)) return { error: `صلاحيتك لا تسمح بأداة ${name}` };
+    for (const r of tool.required) if (args[r] === undefined || args[r] === '') return { error: `missing ${r}` };
+    try {
+      if (!tool.write) {
+        const result = await tool.run(args, admin, ip);
+        audit(admin, `ai.tool.${name}`, null, 'ok', ip);
+        return result;
+      }
+      const prep = await tool.prepare(args);
+      const info = db.prepare(`INSERT INTO ai_actions(admin_id,tool,args_json,summary,status,created_at)
+        VALUES(?,?,?,?,'pending',?)`).run(admin.id, name, JSON.stringify(prep.args), prep.summary, now());
+      const action = { id: Number(info.lastInsertRowid), tool: name, summary: prep.summary, status: 'pending' };
+      proposed.push(action);
+      audit(admin, `ai.propose.${name}`, String(action.id), 'ok', ip);
+      return { status: 'awaiting_owner_confirmation', action_id: action.id, summary: prep.summary,
+        note: 'أخبر المالك أن يراجع بطاقة الإجراء ويوافق لتنفيذه' };
+    } catch (e) {
+      audit(admin, `ai.tool.${name}`, null, 'failed', ip);
+      return { error: String(e.message || e).slice(0, 300) };
+    }
+  }
+
+  // ---------- LLM providers ----------
+  async function callOpenAiCompatible(cfg, messages) {
+    const r = await fetch(`${cfg.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+      body: JSON.stringify({ model: cfg.model, messages, tools: toolSchemas(), tool_choice: 'auto', temperature: 0.4 }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`AI provider HTTP ${r.status}: ${JSON.stringify(data).slice(0, 200)}`);
+    const msg = data.choices && data.choices[0] && data.choices[0].message;
+    if (!msg) throw new Error('AI provider returned no message');
+    return { content: msg.content || '',
+      toolCalls: (msg.tool_calls || []).map((tc) => ({ id: tc.id, name: tc.function.name,
+        args: (() => { try { return JSON.parse(tc.function.arguments || '{}'); } catch { return {}; } })() })) };
+  }
+
+  function geminiSchema(params, required) {
+    const props = {};
+    for (const [k, v] of Object.entries(params)) {
+      props[k] = { type: v.type.toUpperCase() };
+      if (v.items) props[k].items = { type: v.items.type.toUpperCase() };
+    }
+    return { type: 'OBJECT', properties: props, required };
+  }
+  async function callGemini(cfg, messages) {
+    const contents = [];
+    for (const m of messages) {
+      if (m.role === 'system') continue;
+      if (m.role === 'user') contents.push({ role: 'user', parts: [{ text: m.content }] });
+      else if (m.role === 'assistant') {
+        const parts = [];
+        if (m.content) parts.push({ text: m.content });
+        for (const tc of (m.tool_calls || [])) parts.push({ functionCall: { name: tc.function.name,
+          args: (() => { try { return JSON.parse(tc.function.arguments || '{}'); } catch { return {}; } })() } });
+        if (parts.length) contents.push({ role: 'model', parts });
+      } else if (m.role === 'tool') {
+        contents.push({ role: 'user', parts: [{ functionResponse: { name: m.name,
+          response: (() => { try { return JSON.parse(m.content); } catch { return { result: m.content }; } })() } }] });
+      }
+    }
+    const r = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${cfg.model}:generateContent?key=${cfg.apiKey}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+          contents,
+          tools: [{ functionDeclarations: Object.entries(TOOLS).map(([name, t]) => ({
+            name, description: t.desc, parameters: geminiSchema(t.params, t.required) })) }],
+          generationConfig: { temperature: 0.4 },
+        }) });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`Gemini HTTP ${r.status}: ${JSON.stringify(data).slice(0, 200)}`);
+    const parts = (data.candidates && data.candidates[0] && data.candidates[0].content &&
+      data.candidates[0].content.parts) || [];
+    return {
+      content: parts.filter((p) => p.text).map((p) => p.text).join(''),
+      toolCalls: parts.filter((p) => p.functionCall).map((p, i) => ({
+        id: `gemini-${Date.now()}-${i}`, name: p.functionCall.name, args: p.functionCall.args || {} })),
+    };
+  }
+  const callLlm = (cfg, messages) =>
+    cfg.provider === 'gemini' ? callGemini(cfg, messages) : callOpenAiCompatible(cfg, messages);
+
+  const SETUP = {
+    configured: false,
+    message: 'مساعد نيراف الذكي يحتاج مفتاح ذكاء اصطناعي مجاني في إعدادات السيرفر ليعمل.',
+    steps: [
+      'افتح aistudio.google.com/apikey بحسابك في Google وأنشئ مفتاح API مجاني (Gemini).',
+      'في Render: خدمة nirav-anime-server ← Environment ← أضف GEMINI_API_KEY والصق المفتاح، ثم احفظ (يعيد النشر تلقائيًا).',
+      'ارجع هنا وكلّم المساعد — بيشتغل فورًا. المفتاح يبقى في السيرفر فقط، لا يدخل التطبيق أبدًا.',
+      'بديل مفتوح المصدر: AI_BASE_URL + AI_API_KEY + AI_MODEL لأي خدمة متوافقة مع OpenAI (مثل OpenRouter بنماذج مفتوحة مجانية، أو Ollama على جهازك).',
+    ],
+  };
+
+  async function handleAdmin(req, res, p, q) {
+    if (!p.startsWith('/api/admin/ai/')) return false;
+    const ip = req.socket.remoteAddress;
+
+    if (p === '/api/admin/ai/status' && req.method === 'GET') {
+      const a = requirePerm(req, res, 'ai'); if (!a) return true;
+      const cfg = providerConfig();
+      if (!cfg) { send(res, 200, SETUP); return true; }
+      send(res, 200, { configured: true, provider: cfg.provider, model: cfg.model,
+        message: 'مساعد نيراف الذكي جاهز' });
+      return true;
+    }
+
+    if (p === '/api/admin/ai/chat' && req.method === 'POST') {
+      const a = requirePerm(req, res, 'ai'); if (!a) return true;
+      const cfg = providerConfig();
+      if (!cfg) { send(res, 503, { error: 'ai_not_configured', setup: SETUP }); return true; }
+      if (rateLimited(a.id)) { err(res, 429, 'وصلت لحد الرسائل في الساعة — جرّب بعد قليل'); return true; }
+      const body = await readJson(req);
+      const history = (Array.isArray(body.messages) ? body.messages : [])
+        .filter((m) => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string')
+        .slice(-20).map((m) => ({ role: m.role, content: m.content.slice(0, 4000) }));
+      if (!history.length || history[history.length - 1].role !== 'user') {
+        err(res, 400, 'messages[] with last user message required'); return true;
+      }
+      const lastUser = history[history.length - 1].content;
+      (chatRate.get(a.id) || chatRate.set(a.id, []).get(a.id)).push(Date.now());
+
+      // deterministic piracy refusal — before any model call
+      if (PIRACY_RE.test(lastUser)) {
+        audit(a, 'ai.refusal', null, 'refused', ip);
+        send(res, 200, { reply: REFUSAL_AR, actions: [], refused: true });
+        return true;
+      }
+
+      const messages = [{ role: 'system', content: SYSTEM_PROMPT }, ...history];
+      const proposed = [];
+      try {
+        for (let step = 0; step < 6; step++) {
+          const out = await callLlm(cfg, messages);
+          if (!out.toolCalls.length) {
+            audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'ok', ip);
+            send(res, 200, { reply: out.content || 'تم.', actions: proposed });
+            return true;
+          }
+          messages.push({ role: 'assistant', content: out.content || '',
+            tool_calls: out.toolCalls.map((tc) => ({ id: tc.id, type: 'function',
+              function: { name: tc.name, arguments: JSON.stringify(tc.args) } })) });
+          for (const tc of out.toolCalls) {
+            const result = await executeTool(tc.name, tc.args || {}, a, ip, proposed);
+            messages.push({ role: 'tool', tool_call_id: tc.id, name: tc.name,
+              content: JSON.stringify(result).slice(0, 6000) });
+          }
+        }
+        audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'step-limit', ip);
+        send(res, 200, { reply: 'نفّذت عدة خطوات — راجع بطاقات الإجراءات إن وجدت، وكلّمني لو تبغى أكمّل.', actions: proposed });
+      } catch (e) {
+        audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'failed', ip);
+        err(res, 502, 'تعذّر الوصول لمزوّد الذكاء الاصطناعي: ' + String(e.message || e).slice(0, 200));
+      }
+      return true;
+    }
+
+    const m = /^\/api\/admin\/ai\/actions\/(\d+)\/(confirm|reject)$/.exec(p);
+    if (m && req.method === 'POST') {
+      const a = requirePerm(req, res, 'ai'); if (!a) return true;
+      const action = db.prepare('SELECT * FROM ai_actions WHERE id=?').get(m[1]);
+      if (!action) { err(res, 404, 'not found'); return true; }
+      if (action.status !== 'pending') { err(res, 409, 'تم البت في هذا الإجراء من قبل'); return true; }
+      if (m[2] === 'reject') {
+        db.prepare("UPDATE ai_actions SET status='rejected',decided_at=? WHERE id=?").run(now(), m[1]);
+        audit(a, `ai.reject.${action.tool}`, String(m[1]), 'ok', ip);
+        send(res, 200, { ok: true, status: 'rejected', summary: action.summary });
+        return true;
+      }
+      const tool = TOOLS[action.tool];
+      if (!tool || !tool.write) { err(res, 400, 'unknown action'); return true; }
+      if (!can(a.role, tool.perm)) { err(res, 403, 'صلاحيتك لا تسمح بتنفيذ هذا الإجراء'); return true; }
+      try {
+        const result = await tool.execute(JSON.parse(action.args_json));
+        db.prepare("UPDATE ai_actions SET status='executed',result_json=?,decided_at=? WHERE id=?")
+          .run(JSON.stringify(result), now(), m[1]);
+        audit(a, `ai.action.${action.tool}`, String(m[1]), 'ok', ip);
+        send(res, 200, { ok: true, status: 'executed', summary: action.summary, result });
+      } catch (e) {
+        db.prepare("UPDATE ai_actions SET status='failed',result_json=?,decided_at=? WHERE id=?")
+          .run(JSON.stringify({ error: String(e.message || e) }), now(), m[1]);
+        audit(a, `ai.action.${action.tool}`, String(m[1]), 'failed', ip);
+        err(res, 500, 'فشل تنفيذ الإجراء: ' + String(e.message || e).slice(0, 200));
+      }
+      return true;
+    }
+
+    if (p === '/api/admin/ai/actions' && req.method === 'GET') {
+      const a = requirePerm(req, res, 'ai'); if (!a) return true;
+      const rows = db.prepare(`SELECT id,tool,summary,status,created_at,decided_at FROM ai_actions
+        WHERE admin_id=? ORDER BY id DESC LIMIT 50`).all(a.id);
+      send(res, 200, { items: rows });
+      return true;
+    }
+
+    return false;
+  }
+
+  return { handleAdmin, providerConfig, TOOLS };
+};

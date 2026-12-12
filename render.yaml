@@ -27,3 +27,12 @@ services:
         sync: false
       - key: INGEST_WEBHOOK_SECRET
         sync: false
+      # AI assistant («مساعد نيراف الذكي») — set ONE route in the dashboard:
+      - key: GEMINI_API_KEY
+        sync: false # free key from aistudio.google.com/apikey (recommended)
+      - key: AI_BASE_URL
+        sync: false # alternative: OpenAI-compatible endpoint (OpenRouter/Ollama)
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_MODEL
+        sync: false # optional model override

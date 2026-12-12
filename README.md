@@ -82,3 +82,25 @@ else is automatic:
 
 ## API
 See `../docs/API.md` — public viewer contract + admin API.
+
+## AI assistant («مساعد نيراف الذكي»)
+Admin-panel AI that helps manage the platform in Arabic: AniList/catalog
+search, missing-episode reports, stats, schedule, automation status, web
+info search, and — only after owner approval of an action card — adding
+anime/episodes, attaching owner sources, homepage ordering, announcement
+drafts, running automation jobs. It cannot fetch episode files or pirated
+sources (refused by design); web search is metadata/info only.
+
+Activate (free, ~2 minutes):
+1. Create a free Gemini API key at https://aistudio.google.com/apikey
+   (owner's own Google account).
+2. Render → this service → Environment → add `GEMINI_API_KEY` = the key →
+   save (auto-redeploys). Optional `AI_MODEL` to override the model.
+3. Open «مساعد نيراف الذكي» in the admin app and talk to it.
+
+Open-source alternative: set `AI_BASE_URL` + `AI_API_KEY` + `AI_MODEL` to any
+OpenAI-compatible endpoint (e.g. OpenRouter free open models, or an
+Ollama-compatible host). Truly self-hosting an open model needs GPU hosting,
+which the free tier does not provide — the free Gemini key is the practical
+smart route. Keys live only in server env: never in the APK, never in git.
+Without a key the assistant shows setup guidance instead of fake replies.

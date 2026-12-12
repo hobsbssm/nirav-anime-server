@@ -88,11 +88,11 @@ const now = () => new Date().toISOString();
 const ROLES = ['super_admin', 'admin', 'anime_manager', 'episode_manager', 'streaming_manager', 'moderator', 'analytics_viewer'];
 const PERMS = {
   super_admin: ['*'],
-  admin: ['dashboard', 'anime', 'episodes', 'sources', 'subtitles', 'homepage', 'announcements', 'users', 'analytics', 'audit', 'settings', 'upload', 'monitoring'],
-  anime_manager: ['dashboard', 'anime', 'homepage'],
-  episode_manager: ['dashboard', 'episodes', 'subtitles', 'upload'],
-  streaming_manager: ['dashboard', 'sources', 'subtitles', 'monitoring'],
-  moderator: ['dashboard', 'users', 'announcements'],
+  admin: ['dashboard', 'anime', 'episodes', 'sources', 'subtitles', 'homepage', 'announcements', 'users', 'analytics', 'audit', 'settings', 'upload', 'monitoring', 'ai'],
+  anime_manager: ['dashboard', 'anime', 'homepage', 'ai'],
+  episode_manager: ['dashboard', 'episodes', 'subtitles', 'upload', 'ai'],
+  streaming_manager: ['dashboard', 'sources', 'subtitles', 'monitoring', 'ai'],
+  moderator: ['dashboard', 'users', 'announcements', 'ai'],
   analytics_viewer: ['dashboard', 'analytics'],
 };
 const can = (role, perm) => (PERMS[role] || []).includes('*') || (PERMS[role] || []).includes(perm);
@@ -189,6 +189,8 @@ function requirePerm(req, res, perm) {
 }
 
 const automation = require('./automation')({ db, now, getSetting, audit, UPLOAD_DIR, PUBLIC_BASE_URL, send, err, readJson, requirePerm, verifyJwt });
+// AI assistant («مساعد نيراف الذكي») — purely additive, automation untouched.
+const ai = require('./ai')({ db, now, audit, send, err, readJson, requirePerm, can, dashboardData, automation, getSetting });
 
 // generic CRUD helper
 function crud(table, fields, opts = {}) {
@@ -477,6 +479,7 @@ const server = http.createServer(async (req, res) => {
 
     // ================= ADMIN API =================
     if (p.startsWith('/api/admin/')) {
+      if (await ai.handleAdmin(req, res, p, q)) return;
       if (await automation.handleAdmin(req, res, p, q)) return;
       if (p === '/api/admin/me' && req.method === 'GET') {
         const a = requirePerm(req, res, 'dashboard'); if (!a) return;
@@ -734,4 +737,4 @@ if (require.main === module) {
     automation.startScheduler();
   });
 }
-module.exports = { server, db, automation };
+module.exports = { server, db, automation, ai };
