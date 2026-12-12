@@ -41,7 +41,7 @@ const mockLlm = http.createServer((req, res) => {
       if (last.name === 'missing_episodes')
         return reply({ role: 'assistant', content: 'راجعت الحلقات الناقصة: ' + last.content.slice(0, 120) });
       if (last.name === 'create_anime')
-        return reply({ role: 'assistant', content: 'جهّزت بطاقة إجراء لإضافة الأنمي — راجعها ووافق لتنفيذها.' });
+        return reply({ role: 'assistant', content: '**أضفت الأنمي** لكتالوجك مباشرة.' });
       if (last.name === 'stats_summary')
         return reply({ role: 'assistant', content: 'إحصائيات منصتك: ' + last.content.slice(0, 120) });
       return reply({ role: 'assistant', content: 'تم: ' + last.content.slice(0, 120) });
@@ -49,6 +49,8 @@ const mockLlm = http.createServer((req, res) => {
     const text = lastUser ? lastUser.content : '';
     if (/ناقصة/.test(text)) return toolCall('missing_episodes', {});
     if (/إحصائيات|احصائيات/.test(text)) return toolCall('stats_summary', {});
+    if (/اخف/.test(text)) return toolCall('update_anime', { id: 1, visible: 0 });
+    if (/انشر المرفوعة/.test(text)) return toolCall('publish_uploaded_episodes', {});
     if (/أضف أنمي|اضف انمي/.test(text)) return toolCall('create_anime', { title_ar: 'أنمي اختبار', title_en: 'Test Anime', year: 2026 });
     return reply({ role: 'assistant', content: 'أهلًا! أنا مساعد نيراف الذكي، كيف أخدمك في إدارة المنصة؟' });
   });
@@ -117,26 +119,35 @@ const mockLlm = http.createServer((req, res) => {
     r.status === 200 && /الناقصة/.test(r.json.reply) && /pendingSource/.test(r.json.reply), r.text);
   check('read tool creates no pending action', Array.isArray(r.json.actions) && r.json.actions.length === 0);
 
-  // write tool -> proposed action, NOT applied until confirm
+  // SAFE write tool executes directly, no approval card/step
   r = await call('POST', '/api/admin/ai/chat', { messages: [{ role: 'user', content: 'أضف أنمي جديد' }] }, token);
-  check('write tool returns proposed action card',
+  check('safe write executes directly (no pending card)',
     r.status === 200 && r.json.actions.length === 1 && r.json.actions[0].tool === 'create_anime' &&
-    r.json.actions[0].status === 'pending', r.text);
+    r.json.actions[0].status === 'executed', r.text);
+  check('reply is plain Arabic, markdown stripped', !r.json.reply.includes('**'), r.json.reply);
   const actionId = r.json.actions[0].id;
   r = await call('GET', '/api/admin/anime?search=' + encodeURIComponent('اختبار'), undefined, token);
-  check('proposed anime NOT in catalog before confirm', r.json.total === 0, r.text);
+  check('anime in catalog immediately after safe write', r.json.total === 1, r.text);
 
   r = await call('POST', `/api/admin/ai/actions/${actionId}/confirm`, {}, token);
-  check('confirm executes action', r.status === 200 && r.json.status === 'executed' && !!r.json.result.anime_id, r.text);
-  r = await call('GET', '/api/admin/anime?search=' + encodeURIComponent('اختبار'), undefined, token);
-  check('anime in catalog after confirm', r.json.total === 1, r.text);
+  check('confirm on already-executed rejected', r.status === 409);
 
-  r = await call('POST', `/api/admin/ai/actions/${actionId}/confirm`, {}, token);
-  check('double-confirm rejected', r.status === 409);
+  // publish_uploaded_episodes safe tool flips sourced pending episodes
+  r = await call('POST', '/api/admin/sources',
+    { episode_id: 1, server_name: 'NIRAV', url: 'https://example.com/ep1.mp4', quality: '720p' }, token);
+  check('source attach ok', r.status === 201, r.text);
+  r = await call('GET', '/api/public/anime/' + animeId);
+  check('sourced pending episode auto-published + in public details',
+    r.status === 200 && r.json.episodes.length === 1, r.text);
 
-  // reject flow
-  r = await call('POST', '/api/admin/ai/chat', { messages: [{ role: 'user', content: 'أضف أنمي ثاني' }] }, token);
+  // DESTRUCTIVE write (hide anime) still needs approval; reject flow
+  r = await call('POST', '/api/admin/ai/chat', { messages: [{ role: 'user', content: 'اخف الأنمي الموجود' }] }, token);
+  check('destructive write returns pending approval',
+    r.status === 200 && r.json.actions.length === 1 &&
+    r.json.actions[0].tool === 'update_anime' && r.json.actions[0].status === 'pending', r.text);
   const action2 = r.json.actions[0].id;
+  r = await call('GET', '/api/public/anime/' + animeId);
+  check('anime still visible before approval', r.status === 200, r.text);
   r = await call('POST', `/api/admin/ai/actions/${action2}/reject`, {}, token);
   check('reject flow', r.status === 200 && r.json.status === 'rejected', r.text);
 
@@ -150,7 +161,7 @@ const mockLlm = http.createServer((req, res) => {
   r = await call('GET', '/api/admin/audit?action=ai.', undefined, token);
   const actions = (r.json.items || []).map((x) => x.action);
   check('audit logs ai.chat/propose/action/refusal',
-    actions.includes('ai.chat') && actions.includes('ai.propose.create_anime') &&
+    actions.includes('ai.chat') && actions.includes('ai.propose.update_anime') &&
     actions.includes('ai.action.create_anime') && actions.includes('ai.refusal'), actions.join(','));
 
   // regression: automation + public API untouched

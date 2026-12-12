@@ -376,6 +376,7 @@ function crud(table, fields, opts = {}) {
       const info = db.prepare(`INSERT INTO ${table}(${allCols.join(',')}) VALUES(${allCols.map(() => '?').join(',')})`).run(...allVals);
       audit(admin, `${table}.create`, String(info.lastInsertRowid), 'ok', req.socket.remoteAddress);
       const row = db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(info.lastInsertRowid);
+      if (opts.after) opts.after(row);
       send(res, 201, (opts.map || ((r) => r))(row));
     },
     update(req, res, id, body, admin) {
@@ -392,6 +393,7 @@ function crud(table, fields, opts = {}) {
       if (!info.changes) return err(res, 404, 'not found');
       audit(admin, `${table}.update`, String(id), 'ok', req.socket.remoteAddress);
       const row = db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(id);
+      if (opts.after) opts.after(row);
       send(res, 200, (opts.map || ((r) => r))(row));
     },
     remove(req, res, id, admin) {
@@ -413,7 +415,9 @@ const episodeCrud = crud('episodes',
   { required: ['anime_id', 'number'], filters: ['anime_id', 'state'], order: 'anime_id ASC, number ASC', map: episodeView });
 const sourceCrud = crud('sources',
   ['episode_id', 'server_name', 'url', 'kind', 'quality', 'priority', 'enabled', 'download_allowed'],
-  { required: ['episode_id', 'server_name', 'url'], filters: ['episode_id', 'enabled'], order: 'priority ASC, id ASC' });
+  { required: ['episode_id', 'server_name', 'url'], filters: ['episode_id', 'enabled'], order: 'priority ASC, id ASC',
+    // Attaching a source publishes the episode immediately.
+    after: (row) => publishSourcedEpisodes(row.episode_id) });
 const subtitleCrud = crud('subtitles',
   ['episode_id', 'language', 'format', 'url', 'offset_ms', 'enabled'],
   { required: ['episode_id', 'language', 'url'], filters: ['episode_id'], stamps: ['created_at'] });
@@ -432,6 +436,22 @@ if (db.prepare('SELECT COUNT(*) c FROM homepage_sections').get().c === 0) {
    ['upcoming', 'القادم قريبًا', 'Upcoming', 'upcoming'], ['top_rated', 'الأعلى تقييمًا', 'Top Rated', 'top_rated']]
     .forEach((s, i) => ins.run(s[0], s[1], s[2], s[3], '[]', i));
 }
+
+// Uploaded = visible immediately (owner order): any episode that has an
+// enabled source must be published — no extra steps/approvals. Sweeps
+// episodes stuck in pending_source/review (e.g. created by AniList sync
+// before the upload landed) at boot and whenever a source is attached.
+function publishSourcedEpisodes(episodeId) {
+  const sql = `UPDATE episodes SET state='published', updated_at=?
+    WHERE state IN ('pending_source','review')
+      AND EXISTS (SELECT 1 FROM sources s WHERE s.episode_id=episodes.id AND s.enabled=1)
+      ${episodeId ? 'AND id=?' : ''}`;
+  const info = episodeId
+    ? db.prepare(sql).run(now(), episodeId)
+    : db.prepare(sql).run(now());
+  return info.changes;
+}
+publishSourcedEpisodes();
 
 function dashboardData() {
   const c = (sql, ...a) => db.prepare(sql).get(...a).c;
@@ -529,13 +549,19 @@ const server = http.createServer(async (req, res) => {
       const sections = db.prepare('SELECT * FROM homepage_sections WHERE visible=1 ORDER BY sort_order').all();
       const out = sections.map((s) => {
         let items = [];
-        if (s.kind === 'hero') items = db.prepare('SELECT * FROM anime WHERE visible=1 AND deleted_at IS NULL AND featured=1 ORDER BY rank,id DESC LIMIT 10').all();
+        if (s.kind === 'hero') {
+          items = db.prepare('SELECT * FROM anime WHERE visible=1 AND deleted_at IS NULL AND featured=1 ORDER BY rank,id DESC LIMIT 10').all();
+          // Owner library prominent: no featured picks -> newest published uploads lead.
+          if (!items.length) items = db.prepare(`SELECT a.* FROM anime a JOIN episodes e ON e.anime_id=a.id
+            WHERE a.visible=1 AND a.deleted_at IS NULL AND e.state='published'
+            GROUP BY a.id ORDER BY MAX(e.updated_at) DESC LIMIT 10`).all();
+        }
         else if (s.kind === 'popular') items = db.prepare(`SELECT a.* FROM anime a LEFT JOIN events e ON e.anime_id=a.id AND e.type IN ('view','stream_start')
           WHERE a.visible=1 AND a.deleted_at IS NULL GROUP BY a.id ORDER BY COUNT(e.id) DESC LIMIT 20`).all();
         else if (s.kind === 'top_rated') items = db.prepare('SELECT * FROM anime WHERE visible=1 AND deleted_at IS NULL ORDER BY rating DESC LIMIT 20').all();
         else if (s.kind === 'upcoming') items = db.prepare("SELECT * FROM anime WHERE visible=1 AND deleted_at IS NULL AND status='upcoming' ORDER BY id DESC LIMIT 20").all();
         else if (s.kind === 'latest_episodes') items = db.prepare(`SELECT a.* FROM anime a JOIN episodes e ON e.anime_id=a.id
-          WHERE a.visible=1 AND a.deleted_at IS NULL AND e.state='published' GROUP BY a.id ORDER BY MAX(e.created_at) DESC LIMIT 20`).all();
+          WHERE a.visible=1 AND a.deleted_at IS NULL AND e.state='published' GROUP BY a.id ORDER BY MAX(e.updated_at) DESC LIMIT 20`).all();
         else if (s.kind === 'seasonal') items = db.prepare("SELECT * FROM anime WHERE visible=1 AND deleted_at IS NULL AND status='ongoing' ORDER BY id DESC LIMIT 20").all();
         else { const ids = safeJson(s.anime_ids, []); if (ids.length) items = db.prepare(`SELECT * FROM anime WHERE id IN (${ids.map(() => '?').join(',')}) AND visible=1 AND deleted_at IS NULL`).all(...ids); }
         return { key: s.key, titleAr: s.title_ar, titleEn: s.title_en, kind: s.kind, items: items.map(publicAnime) };

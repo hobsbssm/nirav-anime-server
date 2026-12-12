@@ -14,8 +14,10 @@
  *   - No tool can fetch episode files or stream URLs from the web.
  *   - Web search is metadata/info only; piracy requests are refused
  *     deterministically before the model is even called.
- *   - Read tools execute directly; every write becomes a proposed action
- *     the owner must approve in the admin UI before it is applied.
+ *   - Read tools and SAFE arrange writes (add anime, publish uploaded
+ *     episodes, organize homepage, fix metadata) execute directly —
+ *     owner order: no extra steps/approvals. Only destructive writes
+ *     (e.g. hiding an anime) become proposed actions needing approval.
  *   - Every AI chat / proposal / executed action is audit-logged.
  */
 
@@ -24,7 +26,10 @@ const SYSTEM_PROMPT = `أنت «مساعد نيراف الذكي»، مساعد 
 قواعد صارمة:
 - المنصة تدير مكتبة المالك ومصادره المصرحة فقط. لا تبحث أبدًا عن حلقات أو روابط مشاهدة/تنزيل مقرصنة، ولا تقترح مواقع قرصنة، وارفض أي طلب من هذا النوع بلطف مع عرض البديل القانوني (مصادر المالك، مجلده السحابي، الأتمتة).
 - بحث الويب للمعلومات والبيانات الوصفية فقط (أخبار، مواعيد، معلومات عن أنمي)، واذكر مصادرك.
-- أي تعديل (إضافة/تحديث/نشر) يتحول لبطاقة إجراء تحتاج موافقة المالك — أخبره أن يراجع البطاقة ويوافق.
+- إجراءات الترتيب الآمنة (إضافة أنمي، نشر الحلقات المرفوعة، ترتيب الصفحة الرئيسية، إصلاح البيانات) نفّذها مباشرة بنفسك دون طلب موافقة ودون خطوات إضافية على المالك، ثم أخبره بما تم فعلًا.
+- الموافقة تُطلب فقط قبل الإجراءات التدميرية مثل إخفاء أنمي أو حذفه.
+- لا تخترع أماكن بطاقات أو أزرار أو شاشات؛ لا تذكر بطاقة إجراء إلا إذا رجعت لك الأداة بحالة انتظار موافقة فعلًا.
+- اكتب بعربية صافية بسيطة: ممنوع تنسيق ماركداون مثل النجوم المزدوجة والعناوين، وممنوع المصطلحات الإنجليزية؛ اكتب أسماء الأنمي كما هي فقط.
 - لا تخترع بيانات: إذا لم تجد معلومة من الأدوات، قل ذلك بصراحة.
 - كن مختصرًا وعمليًا، واستخدم الأدوات بدل التخمين.`;
 
@@ -209,7 +214,7 @@ module.exports = function createAi(ctx) {
       } },
 
     // ---- write tools: proposed actions, owner confirms ----
-    create_anime_from_anilist: { perm: 'anime', write: true,
+    create_anime_from_anilist: { safe: true, perm: 'anime', write: true,
       desc: 'Add an anime to the catalog with metadata auto-filled from AniList (titles, synopsis, genres, poster, episode count).',
       params: { anilist_id: { type: 'integer' }, title_ar: { type: 'string' } }, required: ['anilist_id'],
       prepare: async (a) => {
@@ -227,7 +232,7 @@ module.exports = function createAi(ctx) {
           VALUES(${cols.map(() => '?').join(',')},?,?)`).run(...cols.map((c) => row[c]), now(), now());
         return { anime_id: Number(info.lastInsertRowid), title_en: row.title_en };
       } },
-    create_anime: { perm: 'anime', write: true,
+    create_anime: { safe: true, perm: 'anime', write: true,
       desc: 'Create a catalog anime manually from given fields.',
       params: { title_ar: { type: 'string' }, title_en: { type: 'string' }, synopsis: { type: 'string' },
         year: { type: 'integer' }, genres: { type: 'array', items: { type: 'string' } },
@@ -242,7 +247,7 @@ module.exports = function createAi(ctx) {
           JSON.stringify(a.genres || []), a.episode_count || null, a.status || 'ongoing', now(), now());
         return { anime_id: Number(info.lastInsertRowid) };
       } },
-    update_anime: { perm: 'anime', write: true,
+    update_anime: { safe: (a) => a.visible === undefined || a.visible !== 0, perm: 'anime', write: true,
       desc: 'Update catalog anime fields (titles, synopsis, status, featured, visible, rank…).',
       params: { id: { type: 'integer' }, title_ar: { type: 'string' }, title_en: { type: 'string' },
         synopsis: { type: 'string' }, status: { type: 'string' }, featured: { type: 'integer' },
@@ -261,7 +266,7 @@ module.exports = function createAi(ctx) {
           .run(...cols.map((c) => a[c]), now(), a.id);
         return { anime_id: a.id, updated: cols };
       } },
-    create_episodes_bulk: { perm: 'episodes', write: true,
+    create_episodes_bulk: { safe: true, perm: 'episodes', write: true,
       desc: 'Create a range of episode rows for an anime (skips existing numbers).',
       params: { anime_id: { type: 'integer' }, from: { type: 'integer' }, to: { type: 'integer' },
         state: { type: 'string' } }, required: ['anime_id', 'from', 'to'],
@@ -282,7 +287,7 @@ module.exports = function createAi(ctx) {
         }
         return { created };
       } },
-    attach_source: { perm: 'sources', write: true,
+    attach_source: { safe: true, perm: 'sources', write: true,
       desc: 'Attach one of the OWNER\'s authorized sources (his server/storage URL) to an episode.',
       params: { episode_id: { type: 'integer' }, server_name: { type: 'string' }, url: { type: 'string' },
         quality: { type: 'string' }, kind: { type: 'string' } }, required: ['episode_id', 'server_name', 'url'],
@@ -300,7 +305,7 @@ module.exports = function createAi(ctx) {
           .run(now(), a.episode_id);
         return { source_id: Number(info.lastInsertRowid) };
       } },
-    set_featured: { perm: 'homepage', write: true,
+    set_featured: { safe: true, perm: 'homepage', write: true,
       desc: 'Feature/unfeature an anime on the homepage hero.',
       params: { anime_id: { type: 'integer' }, featured: { type: 'integer' } }, required: ['anime_id', 'featured'],
       prepare: async (a) => {
@@ -312,7 +317,7 @@ module.exports = function createAi(ctx) {
         db.prepare('UPDATE anime SET featured=?,updated_at=? WHERE id=?').run(a.featured ? 1 : 0, now(), a.anime_id);
         return { anime_id: a.anime_id, featured: a.featured ? 1 : 0 };
       } },
-    homepage_section_update: { perm: 'homepage', write: true,
+    homepage_section_update: { safe: true, perm: 'homepage', write: true,
       desc: 'Update a homepage section (anime list order, visibility, sort order) by section key.',
       params: { key: { type: 'string' }, anime_ids: { type: 'array', items: { type: 'integer' } },
         visible: { type: 'integer' }, sort_order: { type: 'integer' } }, required: ['key'],
@@ -330,7 +335,7 @@ module.exports = function createAi(ctx) {
         db.prepare(`UPDATE homepage_sections SET ${sets.join(',')} WHERE key=?`).run(...vals, a.key);
         return { key: a.key };
       } },
-    draft_announcement: { perm: 'announcements', write: true,
+    draft_announcement: { safe: true, perm: 'announcements', write: true,
       desc: 'Draft an announcement (created unpublished; owner publishes from announcements screen).',
       params: { title: { type: 'string' }, body: { type: 'string' }, kind: { type: 'string' } },
       required: ['title'],
@@ -340,7 +345,49 @@ module.exports = function createAi(ctx) {
           .run(a.kind || 'general', a.title, a.body || null, now());
         return { announcement_id: Number(info.lastInsertRowid), published: 0 };
       } },
-    run_automation_sync: { perm: 'dashboard', write: true,
+    publish_uploaded_episodes: { safe: true, perm: 'episodes', write: true,
+      desc: 'Publish every uploaded episode that has a source but is still pending/review, so it shows in the viewer app immediately. Optional anime_id to limit to one anime.',
+      params: { anime_id: { type: 'integer' } }, required: [],
+      prepare: async (a) => {
+        const where = a.anime_id ? 'AND e.anime_id=?' : '';
+        const args = a.anime_id ? [a.anime_id] : [];
+        const c = db.prepare(`SELECT COUNT(*) c FROM episodes e
+          WHERE e.state IN ('pending_source','review')
+            AND EXISTS (SELECT 1 FROM sources s WHERE s.episode_id=e.id AND s.enabled=1) ${where}`)
+          .get(...args).c;
+        return { args: a, summary: c
+          ? `نشر ${c} حلقة مرفوعة عالقة عشان تظهر في تطبيق المشاهدة فورًا`
+          : 'لا حلقات مرفوعة عالقة — كل المرفوع منشور أصلًا' };
+      },
+      execute: async (a) => {
+        const where = a.anime_id ? 'AND anime_id=?' : '';
+        const args = a.anime_id ? [now(), a.anime_id] : [now()];
+        const info = db.prepare(`UPDATE episodes SET state='published', updated_at=?
+          WHERE state IN ('pending_source','review')
+            AND EXISTS (SELECT 1 FROM sources s WHERE s.episode_id=episodes.id AND s.enabled=1) ${where}`)
+          .run(...args);
+        return { published: info.changes };
+      } },
+    refresh_anime_metadata: { safe: true, perm: 'anime', write: true,
+      desc: 'Fix/refresh a catalog anime metadata (titles, poster, synopsis, genres, year) from AniList using its stored anilist_id.',
+      params: { id: { type: 'integer' } }, required: ['id'],
+      prepare: async (a) => {
+        const row = db.prepare('SELECT title_ar,title_en,anilist_id FROM anime WHERE id=? AND deleted_at IS NULL').get(a.id);
+        if (!row) throw new Error('الأنمي غير موجود');
+        if (!row.anilist_id) throw new Error('هذا الأنمي ما له رقم AniList محفوظ عشان أجدد بياناته');
+        const m = await anilistById(row.anilist_id);
+        if (!m) throw new Error('لم أجد هذا الأنمي في AniList');
+        return { args: { ...a, _row: anilistToAnimeRow(m, row.title_ar) },
+          summary: `تجديد بيانات «${row.title_ar || row.title_en}» من AniList (ملصق ووصف وتصنيفات)` };
+      },
+      execute: async (a) => {
+        const row = { ...a._row }; delete row.anilist_id;
+        const cols = Object.keys(row);
+        db.prepare(`UPDATE anime SET ${cols.map((c) => `${c}=?`).join(',')},updated_at=? WHERE id=?`)
+          .run(...cols.map((c) => row[c]), now(), a.id);
+        return { anime_id: a.id, refreshed: cols };
+      } },
+    run_automation_sync: { safe: true, perm: 'dashboard', write: true,
       desc: 'Run an automation job now: anilist (airing sync), ingest (owner cloud folders), scheduled (publish due).',
       params: { job: { type: 'string' } }, required: ['job'],
       prepare: async (a) => {
@@ -375,13 +422,27 @@ module.exports = function createAi(ctx) {
         return result;
       }
       const prep = await tool.prepare(args);
+      const isSafe = typeof tool.safe === 'function' ? tool.safe(args) : tool.safe === true;
+      if (isSafe) {
+        // Safe arrange action: execute directly, no approval card/step.
+        const result = await tool.execute(prep.args);
+        const info = db.prepare(`INSERT INTO ai_actions(admin_id,tool,args_json,summary,status,result_json,created_at,decided_at)
+          VALUES(?,?,?,?,'executed',?,?,?)`)
+          .run(admin.id, name, JSON.stringify(prep.args), prep.summary,
+            JSON.stringify(result || {}), now(), now());
+        proposed.push({ id: Number(info.lastInsertRowid), tool: name,
+          summary: prep.summary, status: 'executed' });
+        audit(admin, `ai.action.${name}`, String(info.lastInsertRowid), 'ok', ip);
+        return { status: 'executed', summary: prep.summary, result,
+          note: 'تم التنفيذ مباشرة بدون موافقة — أخبر المالك بما تم فعلًا بعربية بسيطة' };
+      }
       const info = db.prepare(`INSERT INTO ai_actions(admin_id,tool,args_json,summary,status,created_at)
         VALUES(?,?,?,?,'pending',?)`).run(admin.id, name, JSON.stringify(prep.args), prep.summary, now());
       const action = { id: Number(info.lastInsertRowid), tool: name, summary: prep.summary, status: 'pending' };
       proposed.push(action);
       audit(admin, `ai.propose.${name}`, String(action.id), 'ok', ip);
       return { status: 'awaiting_owner_confirmation', action_id: action.id, summary: prep.summary,
-        note: 'أخبر المالك أن يراجع بطاقة الإجراء ويوافق لتنفيذه' };
+        note: 'هذا إجراء تدميري يحتاج موافقة المالك قبل تنفيذه' };
     } catch (e) {
       audit(admin, `ai.tool.${name}`, null, 'failed', ip);
       return { error: String(e.message || e).slice(0, 300) };
@@ -557,6 +618,15 @@ module.exports = function createAi(ctx) {
     ],
   };
 
+  // Plain Arabic replies: strip markdown the model may emit anyway.
+  const cleanReply = (t) => String(t || '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*([^*\n]+)\*/g, '$1')
+    .trim();
+
   async function handleAdmin(req, res, p, q) {
     if (!p.startsWith('/api/admin/ai/')) return false;
     const ip = req.socket.remoteAddress;
@@ -600,7 +670,7 @@ module.exports = function createAi(ctx) {
           const out = await callLlm(cfg, messages);
           if (!out.toolCalls.length) {
             audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'ok', ip);
-            send(res, 200, { reply: out.content || 'تم.', actions: proposed });
+            send(res, 200, { reply: cleanReply(out.content) || 'تم.', actions: proposed });
             return true;
           }
           messages.push({ role: 'assistant', content: out.content || '',
@@ -616,14 +686,14 @@ module.exports = function createAi(ctx) {
         }
         audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'step-limit', ip);
         send(res, 200, { reply: summarizeToolResults(toolResults) ||
-          'نفّذت عدة خطوات — راجع بطاقات الإجراءات إن وجدت، وكلّمني لو تبغى أكمّل.', actions: proposed });
+          'نفّذت عدة خطوات، وكلّمني لو تبغى أكمّل.', actions: proposed });
       } catch (e) {
         logAiError(`ai.chat ${cfg.provider}/${cfg.model}`, e);
         // Provider failed AFTER read tools ran -> answer from real data.
         const local = summarizeToolResults(toolResults);
         if (local) {
           audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'fallback-local', ip);
-          send(res, 200, { reply: local, actions: proposed });
+          send(res, 200, { reply: cleanReply(local), actions: proposed });
           return true;
         }
         // Tool-calling request rejected (e.g. schema 400) -> retry once
@@ -633,7 +703,7 @@ module.exports = function createAi(ctx) {
             const out = await callLlm(cfg, messages, { noTools: true });
             if (out.content) {
               audit(a, 'ai.chat', `${cfg.provider}/${cfg.model}`, 'fallback-notools', ip);
-              send(res, 200, { reply: out.content, actions: proposed });
+              send(res, 200, { reply: cleanReply(out.content), actions: proposed });
               return true;
             }
           } catch (e2) { logAiError('ai.chat no-tools retry', e2); }

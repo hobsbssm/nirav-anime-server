@@ -766,7 +766,7 @@ async function processItem(it) {
       ep = await api('POST', '/api/admin/episodes', { anime_id: animeId, number: Number(it.episode),
         title: it.season > 1 ? `الموسم ${it.season} - الحلقة ${it.episode}` : `الحلقة ${it.episode}`,
         state: $('optPublish').checked ? 'published' : 'review' });
-    } else if (ep.state === 'pending_source' && $('optPublish').checked) {
+    } else if (ep.state !== 'published' && $('optPublish').checked) {
       await api('PUT', `/api/admin/episodes/${ep.id}`, { state: 'published' });
     }
     // 3) upload the file itself (progress bar)

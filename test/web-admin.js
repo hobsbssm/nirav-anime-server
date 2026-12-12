@@ -102,6 +102,29 @@ async function call(method, p, body, token, raw) {
   check('viewer sees organized episode source',
     r.status === 200 && r.json.sources.length === 1 && r.json.sources[0].url === url, r.text);
 
+  // Uploaded = visible immediately: pending episode + source auto-publishes
+  r = await call('POST', '/api/admin/episodes',
+    { anime_id: animeId, number: 6, title: 'الحلقة 6', state: 'pending_source' }, token);
+  const pendingId = r.json.id;
+  r = await call('GET', `/api/public/anime/${animeId}`);
+  check('pending episode hidden before source',
+    !r.json.episodes.some((e) => e.id === pendingId), r.text);
+  r = await call('POST', '/api/admin/sources',
+    { episode_id: pendingId, server_name: 'NIRAV', url, kind: 'direct', quality: '720p' }, token);
+  check('attach source to pending episode', r.status === 201, r.text);
+  r = await call('GET', `/api/public/anime/${animeId}`);
+  check('episode in public details immediately after upload',
+    r.json.episodes.some((e) => e.id === pendingId && e.state === 'published'), r.text);
+  r = await call('GET', '/api/public/homepage');
+  const latest = r.json.sections.find((x) => x.key === 'latest');
+  const hero = r.json.sections.find((x) => x.key === 'hero');
+  check('homepage latest includes uploaded anime',
+    !!latest && latest.items.some((a) => a.id === animeId), r.text.slice(0, 400));
+  check('homepage hero falls back to owner uploads (prominent)',
+    !!hero && hero.items.some((a) => a.id === animeId), r.text.slice(0, 400));
+  check('publish-directly default ON in upload center',
+    (await call('GET', '/admin')).text.includes('id="optPublish" checked'));
+
   console.log(`\nweb-admin: ${passed} passed, ${failed} failed`);
   server.close();
   process.exit(failed ? 1 : 0);
