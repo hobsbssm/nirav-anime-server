@@ -17,7 +17,7 @@ services:
       - key: JWT_SECRET
         generateValue: true
       - key: MAX_UPLOAD_MB
-        value: "500"
+        value: "2048"
       # Optional automation ingest (set later when owner configures):
       - key: GOOGLE_DRIVE_API_KEY
         sync: false
@@ -30,6 +30,10 @@ services:
       - key: BACKUP_S3_ENDPOINT
         sync: false
       - key: BACKUP_S3_BUCKET
+        sync: false
+      # Permanent media storage for uploaded episodes: defaults to the
+      # backup bucket under media/ (same S3 keys); set only to split.
+      - key: MEDIA_S3_BUCKET
         sync: false
       - key: INGEST_WEBHOOK_SECRET
         sync: false
