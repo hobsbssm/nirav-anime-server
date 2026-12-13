@@ -69,8 +69,9 @@ async function call(method, p, body, token, raw) {
     r.text.includes('id="uploadBanner"') && r.text.includes('data-progress-pct') &&
     r.text.includes('fmtSpeed') && r.text.includes('جارٍ الرفع') &&
     r.text.includes('اكتمل ✓ نُشرت الحلقة') && r.text.includes('إعادة المحاولة'));
-  check('XHR streams loaded/total progress + beforeunload guard',
-    r.text.includes('xhr.upload.onprogress') && r.text.includes('onProgress(e.loaded, e.total)') &&
+  check('chunked resumable upload + XHR progress + beforeunload guard',
+    r.text.includes('/api/admin/upload/init') && r.text.includes('/chunk/') &&
+    r.text.includes('xhr.upload.onprogress') && r.text.includes('onChunkProgress(e.loaded)') &&
     r.text.includes("addEventListener('beforeunload'") && r.text.includes('updateProgressUI'));
   check('no pirate source references', !/gogoanime|animepahe|9anime|zoro\.|hianime/i.test(r.text));
 
