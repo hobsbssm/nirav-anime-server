@@ -486,6 +486,15 @@ const MIME = { '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.webm': 'video/
   '.srt': 'text/plain; charset=utf-8', '.vtt': 'text/vtt; charset=utf-8' };
 
 const persistence = require('./persistence');
+// Chunked resumable uploads + permanent B2 media storage. The old
+// single-POST upload buffered whole ~367 MB episodes in RAM and died
+// at 100% on Render free (~512 MB) — see src/uploads.js.
+const media = require('./media').createMedia();
+const MAX_UPLOAD_BYTES = parseInt(process.env.MAX_UPLOAD_MB || '2048', 10) * 1024 * 1024;
+const uploads = require('./uploads').createUploads({
+  uploadDir: UPLOAD_DIR, media, maxBytes: MAX_UPLOAD_BYTES,
+  mimeFor: (name) => MIME[path.extname(name).toLowerCase()] || 'application/octet-stream',
+});
 const server = http.createServer(async (req, res) => {
   stats.requests++;
   const url = new URL(req.url, 'http://localhost');
@@ -509,7 +518,10 @@ const server = http.createServer(async (req, res) => {
         push: { configured: fcm.configured(),
           devices: db.prepare('SELECT COUNT(*) c FROM devices').get().c,
           lastPush: fcm.lastPush() },
-        backup: persistence.getStatus() });
+        backup: persistence.getStatus(),
+        media: media.getStatus(),
+        upload: { chunked: true, chunkBytes: 8 * 1024 * 1024,
+          maxUploadBytes: MAX_UPLOAD_BYTES } });
     }
 
     // ---- web upload center (static, same server, no extra hosting) ----
@@ -526,7 +538,26 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/media/') && req.method === 'GET') {
       const name = path.basename(decodeURIComponent(p.slice(7)));
       const file = path.join(UPLOAD_DIR, name);
-      if (!fs.existsSync(file)) return err(res, 404, 'not found');
+      if (!fs.existsSync(file)) {
+        // Permanent copy lives in B2 (local disk is ephemeral): proxy
+        // the signed GET, passing the viewer's Range through, streamed.
+        if (media.configured()) {
+          try {
+            const r = await media.getObject(name, req.headers.range);
+            if (r) {
+              const headers = { 'Content-Type':
+                  MIME[path.extname(name).toLowerCase()] || 'application/octet-stream',
+                'Accept-Ranges': 'bytes', 'Access-Control-Allow-Origin': '*' };
+              for (const h of ['content-length', 'content-range'])
+                if (r.headers.get(h)) headers[h] = r.headers.get(h);
+              res.writeHead(r.status === 206 ? 206 : 200, headers);
+              if (r.body) return require('node:stream').Readable.fromWeb(r.body).pipe(res);
+              return res.end();
+            }
+          } catch (e) { console.error('[media] proxy failed:', e.message); }
+        }
+        return err(res, 404, 'not found');
+      }
       const size = fs.statSync(file).size;
       const type = MIME[path.extname(name).toLowerCase()] || 'application/octet-stream';
       const range = req.headers.range;
@@ -819,7 +850,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/admin/monitoring' && req.method === 'GET') {
         const a = requirePerm(req, res, 'monitoring'); if (!a) return;
         let uploadBytes = 0, uploadFiles = 0;
-        for (const f of fs.readdirSync(UPLOAD_DIR)) { uploadFiles++; uploadBytes += fs.statSync(path.join(UPLOAD_DIR, f)).size; }
+        for (const f of fs.readdirSync(UPLOAD_DIR)) { const st = fs.statSync(path.join(UPLOAD_DIR, f)); if (st.isFile()) { uploadFiles++; uploadBytes += st.size; } }
         return send(res, 200, { uptimeSec: Math.floor((Date.now() - stats.startedAt) / 1000), requests: stats.requests,
           errors: stats.errors, dbBytes: fs.existsSync(path.join(DATA_DIR, 'nirav.db')) ? fs.statSync(path.join(DATA_DIR, 'nirav.db')).size : 0,
           uploadFiles, uploadBytes, nodeVersion: process.version,
@@ -875,16 +906,47 @@ const server = http.createServer(async (req, res) => {
         audit(a, 'settings.update', Object.keys(b).join(','), 'ok', ip);
         return send(res, 200, { ok: true });
       }
-      if (p === '/api/admin/upload' && req.method === 'POST') {
+      // ---- chunked resumable upload (8 MB chunks, streamed to disk) ----
+      // init -> PUT chunk/:index (retry/resume safe) -> complete.
+      // Re-init with same filename+size resumes the same session.
+      if (p === '/api/admin/upload/init' && req.method === 'POST') {
         const a = requirePerm(req, res, 'upload'); if (!a) return;
-        const filename = path.basename(q.filename || 'file.bin').replace(/[^\w.\- ]/g, '_');
-        const stored = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}-${filename}`;
-        const limit = parseInt(process.env.MAX_UPLOAD_MB || '500', 10) * 1024 * 1024;
-        const buf = await readBody(req, limit);
-        fs.writeFileSync(path.join(UPLOAD_DIR, stored), buf);
-        audit(a, 'upload', stored, 'ok', ip);
+        const b = await readJson(req);
+        try {
+          return send(res, 201, uploads.init({ filename: b.filename,
+            size: b.size, chunkSize: b.chunkSize, ownerId: a.id }));
+        } catch (e) { return err(res, e.status || 500, e.message); }
+      }
+      {
+        const mUp = /^\/api\/admin\/upload\/([a-f0-9]{24})(?:\/(chunk)\/(\d+)|\/(complete))?$/.exec(p);
+        if (mUp && (req.method === 'GET' || req.method === 'PUT' ||
+                    req.method === 'POST' || req.method === 'DELETE')) {
+          const a = requirePerm(req, res, 'upload'); if (!a) return;
+          try {
+            if (req.method === 'GET') return send(res, 200, uploads.getStatus(mUp[1], a.id));
+            if (req.method === 'DELETE') return send(res, 200, uploads.abort(mUp[1], a.id));
+            if (mUp[2] === 'chunk' && req.method === 'PUT')
+              return send(res, 200, await uploads.writeChunk(req, mUp[1], mUp[3], a.id));
+            if (mUp[4] === 'complete' && req.method === 'POST') {
+              const base = PUBLIC_BASE_URL || `http://${req.headers.host}`;
+              const result = await uploads.complete(mUp[1], a.id, base);
+              audit(a, 'upload', result.file, 'ok', ip);
+              return send(res, 201, result);
+            }
+            return err(res, 404, 'unknown upload route');
+          } catch (e) { return err(res, e.status || 500, e.message); }
+        }
+      }
+      if (p === '/api/admin/upload' && req.method === 'POST') {
+        // Legacy single-POST (small files / old clients): streamed to
+        // disk, never buffered in RAM, then moved to B2 like chunks.
+        const a = requirePerm(req, res, 'upload'); if (!a) return;
         const base = PUBLIC_BASE_URL || `http://${req.headers.host}`;
-        return send(res, 201, { ok: true, file: stored, bytes: buf.length, url: `${base}/media/${encodeURIComponent(stored)}` });
+        try {
+          const result = await uploads.legacyUpload(req, q.filename || 'file.bin', base);
+          audit(a, 'upload', result.file, 'ok', ip);
+          return send(res, 201, result);
+        } catch (e) { return err(res, e.status || 500, e.message); }
       }
       // ---- AniList search: find ANY anime by name (not only local catalog) ----
       if (p === '/api/admin/anilist/search' && req.method === 'GET') {
@@ -1249,6 +1311,59 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { ok: true });
       }
 
+      // ---- dedicated delete-anime panel (web + admin) ----
+      if (p === '/api/admin/anime-counts' && req.method === 'GET') {
+        const a = requirePerm(req, res, 'anime'); if (!a) return;
+        const rows = db.prepare(`SELECT a.*,
+          (SELECT COUNT(*) FROM episodes e WHERE e.anime_id=a.id) episode_total,
+          (SELECT COUNT(*) FROM sources s JOIN episodes e ON e.id=s.episode_id
+            WHERE e.anime_id=a.id) source_total
+          FROM anime a WHERE a.deleted_at IS NULL ORDER BY a.id DESC LIMIT 500`).all();
+        return send(res, 200, { items: rows.map((r) => ({ ...publicAnime(r),
+          episodeTotal: r.episode_total, sourceTotal: r.source_total })) });
+      }
+      {
+        const mDel = /^\/api\/admin\/anime\/(\d+)\/delete$/.exec(p);
+        if (mDel && req.method === 'POST') {
+          const a = requirePerm(req, res, 'anime'); if (!a) return;
+          const row = db.prepare('SELECT * FROM anime WHERE id=? AND deleted_at IS NULL').get(mDel[1]);
+          if (!row) return err(res, 404, 'الأنمي غير موجود');
+          const b = await readJson(req).catch(() => ({}));
+          const confirm = String(b.confirm || '').trim();
+          const titles = [row.title_ar, row.title_en, row.title_jp, row.title_alt]
+            .filter(Boolean).map((t) => String(t).trim());
+          if (confirm !== 'حذف' && !titles.includes(confirm))
+            return err(res, 400, 'للتأكيد اكتب اسم الأنمي أو كلمة «حذف»');
+          const eps = db.prepare('SELECT id FROM episodes WHERE anime_id=?').all(row.id);
+          const epIds = eps.map((e) => e.id);
+          let sources = [], subtitles = [];
+          if (epIds.length) {
+            const ph = epIds.map(() => '?').join(',');
+            sources = db.prepare(`SELECT url FROM sources WHERE episode_id IN (${ph})`).all(...epIds);
+            subtitles = db.prepare(`SELECT url FROM subtitles WHERE episode_id IN (${ph})`).all(...epIds);
+            db.prepare(`DELETE FROM episode_skip_segments WHERE episode_id IN (${ph})`).run(...epIds);
+            db.prepare(`DELETE FROM sources WHERE episode_id IN (${ph})`).run(...epIds);
+            db.prepare(`DELETE FROM subtitles WHERE episode_id IN (${ph})`).run(...epIds);
+            db.prepare(`DELETE FROM episodes WHERE anime_id=?`).run(row.id);
+          }
+          db.prepare('DELETE FROM broadcast_notifications WHERE anime_id=?').run(row.id);
+          db.prepare('DELETE FROM events WHERE anime_id=?').run(row.id);
+          db.prepare('DELETE FROM anime WHERE id=?').run(row.id);
+          // Remove uploaded media files (local + B2), best effort.
+          const mediaNames = [...sources, ...subtitles]
+            .map((x) => { const m2 = /\/media\/([^/?#]+)/.exec(x.url || '');
+              return m2 ? decodeURIComponent(m2[1]) : null; }).filter(Boolean);
+          for (const n of mediaNames) {
+            fs.rmSync(path.join(UPLOAD_DIR, path.basename(n)), { force: true });
+            if (media.configured()) media.deleteObject(path.basename(n)).catch(() => {});
+          }
+          audit(a, 'anime.delete_cascade', `${row.id}:${titles[0] || ''} eps=${epIds.length} sources=${sources.length}`, 'ok', ip);
+          return send(res, 200, { ok: true, deletedAnime: row.id,
+            deletedEpisodes: epIds.length, deletedSources: sources.length,
+            deletedSubtitles: subtitles.length, deletedFiles: mediaNames.length });
+        }
+      }
+
       // generic CRUD routes
       const routes = [
         ['anime', animeCrud, 'anime'], ['episodes', episodeCrud, 'episodes'], ['sources', sourceCrud, 'sources'],
@@ -1297,4 +1412,4 @@ function start(port = PORT) {
 }
 if (require.main === module) start();
 try { require('./persistence').startBackups(db, DATA_DIR); } catch (e) { console.error('[persistence]', e.message); }
-module.exports = { server, db, automation, ai, appstate, fcm, start };
+module.exports = { server, db, automation, ai, appstate, fcm, media, uploads, start };
