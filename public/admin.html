@@ -90,6 +90,19 @@ td input[type=checkbox],th input[type=checkbox]{width:auto;accent-color:var(--re
 .aniItem .t{font-weight:700;font-size:14.5px;line-height:1.5}
 .aniItem .s{color:var(--muted);font-size:12.5px;line-height:1.7}
 .aniState{color:var(--muted);font-size:13px;margin-top:8px;line-height:1.8}
+
+.imgAdjust{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}@media(max-width:760px){.imgAdjust{grid-template-columns:1fr}}
+.imgField{border:1px solid var(--line);border-radius:14px;padding:14px;background:var(--card)}
+.imgField h3{margin:0 0 8px;font-size:16px}
+.imgField canvas{width:100%;border-radius:10px;background:#26262E;display:block}
+.imgField canvas.posterCv{aspect-ratio:2/3;max-height:340px;object-fit:cover}
+.imgField canvas.bannerCv{aspect-ratio:16/9}
+.imgField input[type=range]{accent-color:var(--red);padding:0}
+.imgField .sliderRow{display:grid;grid-template-columns:86px 1fr;align-items:center;gap:8px;margin-top:6px}
+.imgField .sliderRow label{margin:0}
+.delItem{display:flex;gap:12px;align-items:center;padding:10px 4px;border-bottom:1px solid var(--line)}
+.delItem img{width:46px;height:64px;object-fit:cover;border-radius:8px;background:#26262E;flex:none}
+.btn.danger{background:#7F1D1D;border:1px solid var(--bad)}
 </style>
 </head>
 <body>
@@ -172,6 +185,30 @@ td input[type=checkbox],th input[type=checkbox]{width:auto;accent-color:var(--re
           <input id="batchSeason" type="number" min="1" value="1">
         </div>
       </div>
+      <div class="imgAdjust">
+        <div class="imgField">
+          <h3>🖼 ملصق الأنمي (2:3)</h3>
+          <input type="file" id="posterFile" accept="image/*">
+          <canvas id="posterCanvas" class="posterCv" width="600" height="900"></canvas>
+          <div class="sliderRow"><label>التكبير</label><input type="range" id="posterZoom" min="1" max="3" step="0.01" value="1"></div>
+          <div class="sliderRow"><label>التركيز ↔</label><input type="range" id="posterFx" min="0" max="100" value="50"></div>
+          <div class="sliderRow"><label>التركيز ↕</label><input type="range" id="posterFy" min="0" max="100" value="50"></div>
+          <p class="hint2">المعاينة مثل ما تظهر في تطبيق المشاهدة بالضبط.</p>
+        </div>
+        <div class="imgField">
+          <h3>🖼 غلاف الأنمي (16:9)</h3>
+          <input type="file" id="bannerFile" accept="image/*">
+          <canvas id="bannerCanvas" class="bannerCv" width="1280" height="720"></canvas>
+          <div class="sliderRow"><label>التكبير</label><input type="range" id="bannerZoom" min="1" max="3" step="0.01" value="1"></div>
+          <div class="sliderRow"><label>التركيز ↔</label><input type="range" id="bannerFx" min="0" max="100" value="50"></div>
+          <div class="sliderRow"><label>التركيز ↕</label><input type="range" id="bannerFy" min="0" max="100" value="50"></div>
+          <p class="hint2">المعاينة مثل ما تظهر في تطبيق المشاهدة بالضبط.</p>
+        </div>
+      </div>
+      <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="btn ghost" id="applyImagesBtn">حفظ الصور للأنمي المختار</button>
+        <span class="okmsg" id="imagesMsg"></span>
+      </div>
       <div class="scope" role="radiogroup" aria-label="نطاق التطبيق">
         <label><input type="radio" name="batchScope" value="untitled" checked> الملفات بدون اسم فقط</label>
         <label><input type="radio" name="batchScope" value="all"> كل ملفات القائمة</label>
@@ -232,6 +269,13 @@ td input[type=checkbox],th input[type=checkbox]{width:auto;accent-color:var(--re
       <div class="err" id="skipMsg"></div>
       <button class="btn small" id="skipAddBtn">إضافة مقطع تخطي</button>
     </div>
+  </details>
+
+  <details class="card" id="deletePanel">
+    <summary>🗑 حذف الأنمي</summary>
+    <p style="color:var(--muted);font-size:13.5px;line-height:1.9">حذف نهائي: الأنمي وحلقاته ومصادره وملفاته المرفوعة. للتأكيد بيطلب منك كتابة اسم الأنمي.</p>
+    <input id="delSearch" placeholder="ابحث عن أنمي لحذفه…">
+    <div id="delList" style="margin-top:10px"></div>
   </details>
 
   <details class="card">
@@ -304,26 +348,64 @@ async function api(method, path, body) {
   if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
   return data;
 }
-function uploadFile(file, onProgress) {
+/* Chunked resumable upload (8 MB parts): a ~367 MB episode used to
+   die at 100% because the server buffered it whole in RAM. Now each
+   part streams to disk, a failed part retries alone, and pressing
+   «إعادة المحاولة» resumes — only missing parts are re-sent. */
+const UPLOAD_CHUNK = 8 * 1024 * 1024;
+function uploadChunk(uploadId, index, blob, onChunkProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/admin/upload?filename=' + encodeURIComponent(file.name));
+    xhr.open('PUT', `/api/admin/upload/${uploadId}/chunk/${index}`);
     xhr.setRequestHeader('Authorization', 'Bearer ' + token);
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) onProgress(e.loaded, e.total);
-      else onProgress(e.loaded, file.size || 0);
-    };
-    xhr.upload.onload = () => onProgress(file.size, file.size, true);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onChunkProgress(e.loaded); };
     xhr.onload = () => {
       let data = {}; try { data = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) resolve(data);
       else if (xhr.status === 401) { logout(); reject(new Error('انتهت الجلسة — سجّل دخولك من جديد ثم أعد المحاولة')); }
-      else if (xhr.status === 413) reject(new Error('الملف أكبر من حد الرفع في السيرفر'));
-      else reject(new Error(data.error || ('فشل الرفع HTTP ' + xhr.status)));
+      else reject(new Error(data.error || ('فشل رفع جزء من الملف HTTP ' + xhr.status)));
     };
     xhr.onerror = () => reject(new Error('انقطع الاتصال أثناء الرفع'));
-    xhr.send(file);
+    xhr.send(blob);
   });
+}
+async function uploadFile(file, onProgress) {
+  const session = await api('POST', '/api/admin/upload/init',
+    { filename: file.name, size: file.size, chunkSize: UPLOAD_CHUNK });
+  const chunkSize = session.chunkSize || UPLOAD_CHUNK;
+  const totalChunks = session.totalChunks;
+  let received = new Set(session.received || []);
+  const bytesOf = (set) => [...set].reduce(
+    (a, i) => a + Math.min(chunkSize, file.size - i * chunkSize), 0);
+  onProgress(bytesOf(received), file.size);
+  for (let i = 0; i < totalChunks; i++) {
+    if (received.has(i)) continue;
+    const blob = file.slice(i * chunkSize, Math.min(file.size, (i + 1) * chunkSize));
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4 && !received.has(i); attempt++) {
+      try {
+        const base = bytesOf(received);
+        const st = await uploadChunk(session.uploadId, i, blob,
+          (loaded) => onProgress(Math.min(file.size, base + loaded), file.size));
+        received = new Set(st.received || [...received, i]);
+        onProgress(bytesOf(received), file.size);
+      } catch (e) {
+        lastErr = e;
+        if (/انتهت الجلسة/.test(e.message)) throw e;
+        // Re-sync with the server: the part may have landed anyway.
+        try {
+          const st = await api('GET', `/api/admin/upload/${session.uploadId}`);
+          received = new Set(st.received || []);
+          onProgress(bytesOf(received), file.size);
+        } catch { /* keep retrying the part */ }
+        if (!received.has(i) && attempt < 3)
+          await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      }
+    }
+    if (!received.has(i)) throw lastErr || new Error('فشل رفع جزء من الملف');
+  }
+  onProgress(file.size, file.size, true); // sent; server assembles + stores
+  return api('POST', `/api/admin/upload/${session.uploadId}/complete`, {});
 }
 
 /* ---------- unmistakable upload progress ---------- */
@@ -396,6 +478,114 @@ function updateProgressUI(it) {
   if (msgEl && it.msg) msgEl.textContent = it.msg;
   renderUploadSummary();
 }
+
+
+/* ---------- poster/banner adjustment (crop/zoom/focal, viewer-exact) ---------- */
+const imgState = { poster: { img: null }, banner: { img: null } };
+function cropRect(W, H, aspect, zoom, fx, fy) {
+  let cw, ch;
+  if (W / H > aspect) { ch = H; cw = H * aspect; } else { cw = W; ch = W / aspect; }
+  cw /= zoom; ch /= zoom;
+  const x = Math.min(Math.max(fx * W - cw / 2, 0), W - cw);
+  const y = Math.min(Math.max(fy * H - ch / 2, 0), H - ch);
+  return { x, y, cw, ch };
+}
+function drawAdjust(kind) {
+  const st = imgState[kind];
+  const cv = $(kind + 'Canvas');
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#26262E'; ctx.fillRect(0, 0, cv.width, cv.height);
+  if (!st.img) {
+    ctx.fillStyle = '#A1A1AA'; ctx.font = '28px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(kind === 'poster' ? 'اختر صورة الملصق' : 'اختر صورة الغلاف',
+      cv.width / 2, cv.height / 2);
+    return;
+  }
+  const aspect = kind === 'poster' ? 2 / 3 : 16 / 9;
+  const r = cropRect(st.img.naturalWidth, st.img.naturalHeight, aspect,
+    parseFloat($(kind + 'Zoom').value),
+    $(kind + 'Fx').value / 100, $(kind + 'Fy').value / 100);
+  ctx.drawImage(st.img, r.x, r.y, r.cw, r.ch, 0, 0, cv.width, cv.height);
+}
+for (const kind of ['poster', 'banner']) {
+  $(kind + 'File').onchange = (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    const img = new Image();
+    img.onload = () => { imgState[kind].img = img; drawAdjust(kind); };
+    img.src = URL.createObjectURL(f);
+  };
+  for (const ctl of ['Zoom', 'Fx', 'Fy'])
+    $(kind + ctl).oninput = () => drawAdjust(kind);
+  drawAdjust(kind);
+}
+$('applyImagesBtn').onclick = async () => {
+  const msg = $('imagesMsg');
+  if (!imgState.poster.img && !imgState.banner.img) {
+    msg.style.color = 'var(--bad)'; msg.textContent = 'اختر صورة ملصق أو غلاف أولًا.'; return;
+  }
+  msg.style.color = ''; msg.textContent = 'جارٍ حفظ الصور…';
+  try {
+    const preset = await resolveBatchAnime();
+    if (!preset) throw new Error('اختر الأنمي أو اكتب اسمه أولًا من اللوحة فوق');
+    const patch = {};
+    for (const kind of ['poster', 'banner']) {
+      if (!imgState[kind].img) continue;
+      const blob = await new Promise((r) => $(kind + 'Canvas').toBlob(r, 'image/jpeg', 0.9));
+      const file = new File([blob], `${kind}-${preset.animeId}.jpg`, { type: 'image/jpeg' });
+      const up = await uploadFile(file, () => {});
+      patch[kind === 'poster' ? 'poster_url' : 'banner_url'] = up.url;
+    }
+    await api('PUT', `/api/admin/anime/${preset.animeId}`, patch);
+    await loadCatalog();
+    msg.style.color = 'var(--ok)';
+    msg.textContent = `حُفظت صور «${preset.title}» بالأبعاد المضبوطة ✓`;
+  } catch (e) { msg.style.color = 'var(--bad)'; msg.textContent = 'فشل: ' + e.message; }
+};
+
+/* ---------- dedicated delete-anime panel ---------- */
+let deleteRows = [];
+async function loadDeleteList() {
+  try {
+    const r = await api('GET', '/api/admin/anime-counts');
+    deleteRows = r.items || [];
+    renderDeleteList($('delSearch').value);
+  } catch (e) { $('delList').innerHTML = '<p class="err">' + escapeHtml(e.message) + '</p>'; }
+}
+function renderDeleteList(filter) {
+  const n = normalize(filter || '');
+  const rows = deleteRows.filter((a) => !n ||
+    normalize(a.title_ar || '').includes(n) || normalize(a.title_en || '').includes(n));
+  $('delList').innerHTML = rows.length ? rows.map((a) => {
+    const title = a.title_ar || a.title_en || ('#' + a.id);
+    const poster = a.poster_url || a.posterUrl;
+    return `<div class="delItem">
+      ${poster ? `<img src="${escapeHtml(poster)}" alt="">` : '<img alt="">'}
+      <div style="flex:1"><b>${escapeHtml(title)}</b>
+        <div style="color:var(--muted);font-size:13px">${a.episodeTotal ?? 0} حلقة · ${a.sourceTotal ?? 0} مصدر</div></div>
+      <button class="btn small danger" data-del="${a.id}">🗑 حذف</button>
+    </div>`;
+  }).join('') : '<p style="color:var(--muted)">ما في أنميات في الكتالوج.</p>';
+}
+$('delSearch').oninput = (e) => renderDeleteList(e.target.value);
+$('deletePanel').addEventListener('toggle', (e) => { if (e.target.open) loadDeleteList(); });
+$('delList').addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-del]'); if (!btn) return;
+  const a = deleteRows.find((x) => x.id === Number(btn.dataset.del)); if (!a) return;
+  const title = a.title_ar || a.title_en || ('#' + a.id);
+  const typed = prompt(
+    `حذف نهائي لـ«${title}» مع ${a.episodeTotal ?? 0} حلقة ومصادرها وملفاتها.\n` +
+    'للتأكيد اكتب اسم الأنمي بالضبط:');
+  if (typed === null) return;
+  btn.disabled = true; btn.textContent = 'جارٍ الحذف…';
+  try {
+    const r = await api('POST', `/api/admin/anime/${a.id}/delete`, { confirm: typed.trim() });
+    showUploadBanner(`حُذف «${title}» نهائيًا مع ${r.deletedEpisodes} حلقة ✓`);
+    await Promise.allSettled([loadDeleteList(), loadCatalog(), loadStats()]);
+  } catch (err) {
+    btn.disabled = false; btn.textContent = '🗑 حذف';
+    showUploadBanner('ما انحذف: ' + err.message, true);
+  }
+});
 
 /* ---------- auth ---------- */
 let setupRequired = false;
