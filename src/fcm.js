@@ -194,7 +194,49 @@ function createFcm({ db, env = process.env, fetchImpl = fetch, logger = console 
     return record(row, result, devices.length);
   }
 
-  return { configured, sendBroadcast, lastPush: () => lastPushResult, CHANNEL_ID };
+  /**
+   * Push one message to a single registered device (support replies).
+   * Never throws; returns {configured, sent, pruned, failed, skipped}.
+   * data carries the deep link (e.g. deepLink:'support', threadId).
+   */
+  async function sendToDevice(deviceId, { title, body, data = {} } = {}) {
+    const result = { configured: configured(), sent: 0, pruned: 0, failed: 0, skipped: null };
+    if (!result.configured) { result.skipped = 'no-credentials'; return result; }
+    const device = db.prepare('SELECT device_id, fcm_token FROM devices WHERE device_id=?').get(deviceId);
+    if (!device || !device.fcm_token) { result.skipped = 'no-device'; return result; }
+    let token;
+    try { token = await getAccessToken(); }
+    catch (e) { result.failed = 1; logger.error(`[fcm] support push: ${e.message}`); return result; }
+    const apiBase = (env.FCM_API_BASE || 'https://fcm.googleapis.com').replace(/\/$/, '');
+    const url = `${apiBase}/v1/projects/${creds.project_id}/messages:send`;
+    const payload = { message: {
+      token: device.fcm_token,
+      notification: { title: title || '', body: body || '' },
+      data: Object.fromEntries(Object.entries(data).map(([k, v]) => [k, String(v)])),
+      android: { priority: 'HIGH', notification: {
+        channel_id: CHANNEL_ID, sound: 'default',
+        notification_priority: 'PRIORITY_HIGH', visibility: 'PUBLIC' } },
+    } };
+    try {
+      const r = await fetchImpl(url, { method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(payload) });
+      if (r.ok) { result.sent = 1; return result; }
+      const respData = await r.json().catch(() => ({}));
+      const details = (respData.error && respData.error.details) || [];
+      const fcmCode = (details.find((x) => x && x.errorCode) || {}).errorCode || '';
+      if (r.status === 404 || fcmCode === 'UNREGISTERED' || fcmCode === 'SENDER_ID_MISMATCH') {
+        db.prepare('DELETE FROM devices WHERE fcm_token=?').run(device.fcm_token);
+        result.pruned = 1;
+      } else {
+        result.failed = 1;
+        logger.error(`[fcm] support push failed HTTP ${r.status} ${fcmCode}`.trim());
+      }
+    } catch (e) { result.failed = 1; logger.error(`[fcm] support push error ${e.message}`); }
+    return result;
+  }
+
+  return { configured, sendBroadcast, sendToDevice, lastPush: () => lastPushResult, CHANNEL_ID };
 }
 
 module.exports = { createFcm, DEFAULT_SECRET_PATH, CHANNEL_ID };

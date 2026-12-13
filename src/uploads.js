@@ -40,7 +40,9 @@ async function streamToFile(req, dest, limit) {
   const counter = new Transform({
     transform(chunk, enc, cb) {
       size += chunk.length;
-      if (size > limit) return cb(new UploadError(413, 'الملف أكبر من حد الرفع في السيرفر'));
+      // Past the limit: keep draining (discard) so the client reliably
+      // receives the 413 instead of a reset socket; file removed below.
+      if (size > limit) return cb(null, Buffer.alloc(0));
       cb(null, chunk);
     },
   });
@@ -50,6 +52,10 @@ async function streamToFile(req, dest, limit) {
     fs.rmSync(dest, { force: true });
     if (e instanceof UploadError) throw e;
     throw new UploadError(400, 'انقطع الاتصال أثناء الرفع');
+  }
+  if (size > limit) {
+    fs.rmSync(dest, { force: true });
+    throw new UploadError(413, 'الملف أكبر من حد الرفع في السيرفر');
   }
   return size;
 }
@@ -222,10 +228,11 @@ function createUploads({ uploadDir, media, maxBytes, mimeFor }) {
   }
 
   /** Legacy single-POST upload, streamed to disk (no RAM buffering). */
-  async function legacyUpload(req, filename, baseUrl) {
+  async function legacyUpload(req, filename, baseUrl, limitBytes) {
     const stored = storedName(filename);
     const tmp = path.join(uploadDir, stored + '.part');
-    const size = await streamToFile(req, tmp, maxBytes);
+    const size = await streamToFile(req, tmp,
+      limitBytes ? Math.min(limitBytes, maxBytes) : maxBytes);
     const fin = await finalize(tmp, stored, size);
     return { ok: true, file: stored, bytes: size, storage: fin.storage,
       ...(fin.mediaError ? { mediaError: fin.mediaError } : {}),

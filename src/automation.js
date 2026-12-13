@@ -125,6 +125,8 @@ module.exports = function createAutomation(ctx) {
     if (!existing) {
       db.prepare(`INSERT INTO sources(episode_id,server_name,url,kind,quality,priority,enabled,download_allowed,created_at,updated_at)
         VALUES(?,?,?,?,?,0,1,1,?,?)`).run(ep.id, source.name || 'NIRAV', file.url, kind, parsed.quality || '720p', now(), now());
+      // Queue background AI scene-cut analysis («قسم القص والحجب»).
+      if (ctx.onSourceCreated) try { ctx.onSourceCreated({ episode_id: ep.id, url: file.url }); } catch {}
     }
     mark(publish ? 'published' : 'review');
     notify('ingest', publish ? 'حلقة جديدة نُشرت تلقائيًا' : 'حلقة جديدة بانتظار المراجعة',

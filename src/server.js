@@ -131,15 +131,15 @@ const now = () => new Date().toISOString();
 const ROLES = ['super_admin', 'admin', 'anime_manager', 'episode_manager', 'streaming_manager', 'moderator', 'analytics_viewer'];
 const PERMS = {
   super_admin: ['*'],
-  admin: ['dashboard', 'anime', 'episodes', 'sources', 'subtitles', 'homepage', 'announcements', 'notifications', 'users', 'analytics', 'audit', 'settings', 'upload', 'monitoring', 'ai'],
+  admin: ['dashboard', 'anime', 'episodes', 'sources', 'subtitles', 'homepage', 'announcements', 'notifications', 'users', 'analytics', 'audit', 'settings', 'upload', 'monitoring', 'ai', 'support'],
   anime_manager: ['dashboard', 'anime', 'homepage', 'ai'],
   episode_manager: ['dashboard', 'episodes', 'subtitles', 'upload', 'ai'],
   streaming_manager: ['dashboard', 'sources', 'subtitles', 'monitoring', 'ai'],
-  moderator: ['dashboard', 'users', 'announcements', 'notifications', 'ai'],
+  moderator: ['dashboard', 'users', 'announcements', 'notifications', 'ai', 'support'],
   analytics_viewer: ['dashboard', 'analytics'],
 };
 const ALL_PERMS = ['dashboard', 'anime', 'episodes', 'sources', 'subtitles', 'homepage',
-  'announcements', 'notifications', 'users', 'analytics', 'audit', 'settings', 'upload', 'monitoring', 'ai'];
+  'announcements', 'notifications', 'users', 'analytics', 'audit', 'settings', 'upload', 'monitoring', 'ai', 'support'];
 function can(roleOrAdmin, perm) {
   const role = typeof roleOrAdmin === 'string' ? roleOrAdmin : roleOrAdmin.role;
   if (role === 'super_admin') return true;
@@ -186,7 +186,7 @@ const stats = { startedAt: Date.now(), requests: 0, errors: 0 };
 function send(res, code, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS' });
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS' });
   res.end(body);
 }
 const err = (res, code, msg) => { stats.errors++; send(res, code, { error: msg }); };
@@ -219,16 +219,22 @@ function publicAnime(a) {
 // Viewer auto-skips [startSec,endSec] during playback (adult/immoral scenes).
 const SKIP_SEGMENT_TYPES = ['adult', 'immoral', 'other'];
 const segmentView = (r) => ({ id: r.id, episodeId: r.episode_id,
-  startSec: r.start_sec, endSec: r.end_sec, type: r.type, label: r.label || null });
+  startSec: r.start_sec, endSec: r.end_sec, type: r.type, label: r.label || null,
+  source: r.source || 'manual', confidence: r.confidence ?? null,
+  status: r.status || 'approved', reviewed: !!r.reviewed });
+// Viewers only ever receive APPROVED segments: low-confidence AI cuts
+// wait for owner review in «قسم القص والحجب» (src/analyze.js).
 function skipSegmentsFor(episodeId) {
-  return db.prepare('SELECT * FROM episode_skip_segments WHERE episode_id=? ORDER BY start_sec, id')
+  return db.prepare(`SELECT * FROM episode_skip_segments WHERE episode_id=?
+    AND COALESCE(status,'approved')='approved' ORDER BY start_sec, id`)
     .all(episodeId).map(segmentView);
 }
 function skipSegmentsByEpisode(episodeIds) {
   const map = new Map(episodeIds.map((id) => [id, []]));
   if (!episodeIds.length) return map;
   const rows = db.prepare(`SELECT * FROM episode_skip_segments
-    WHERE episode_id IN (${episodeIds.map(() => '?').join(',')}) ORDER BY start_sec, id`).all(...episodeIds);
+    WHERE episode_id IN (${episodeIds.map(() => '?').join(',')})
+      AND COALESCE(status,'approved')='approved' ORDER BY start_sec, id`).all(...episodeIds);
   for (const r of rows) if (map.has(r.episode_id)) map.get(r.episode_id).push(segmentView(r));
   return map;
 }
@@ -266,9 +272,18 @@ function requirePerm(req, res, perm) {
   return admin;
 }
 
-const automation = require('./automation')({ db, now, getSetting, audit, UPLOAD_DIR, PUBLIC_BASE_URL, send, err, readJson, requirePerm, verifyJwt });
+// AI content protection («قسم القص والحجب»): background analysis cuts
+// only sexual/immoral scenes; episodes are never blocked whole and
+// publish/playback never waits for analysis. See src/analyze.js.
+const analyze = require('./analyze').createAnalyze({
+  db, now, audit, send, err, readJson, requirePerm,
+  uploadDir: UPLOAD_DIR, dataDir: DATA_DIR, publicBaseUrl: PUBLIC_BASE_URL,
+  onChanged: () => require('./persistence').scheduleSnapshot(2000) });
+const automation = require('./automation')({ db, now, getSetting, audit, UPLOAD_DIR, PUBLIC_BASE_URL, send, err, readJson, requirePerm, verifyJwt,
+  onSourceCreated: (src) => analyze.onSourceLinked(src) });
 // AI assistant («مساعد نيراف الذكي») — purely additive, automation untouched.
-const ai = require('./ai')({ db, now, audit, send, err, readJson, requirePerm, can, dashboardData, automation, getSetting });
+const ai = require('./ai')({ db, now, audit, send, err, readJson, requirePerm, can, dashboardData, automation, getSetting,
+  onSourceCreated: (src) => analyze.onSourceLinked(src) });
 // Prayer-time lock + maintenance mode (viewer app-state) — additive.
 const appstate = require('./appstate')({ db, getSetting, audit, send, err, readJson, requirePerm });
 // FCM instant push for broadcasts — additive, inert without credentials.
@@ -417,8 +432,9 @@ const episodeCrud = crud('episodes',
 const sourceCrud = crud('sources',
   ['episode_id', 'server_name', 'url', 'kind', 'quality', 'priority', 'enabled', 'download_allowed'],
   { required: ['episode_id', 'server_name', 'url'], filters: ['episode_id', 'enabled'], order: 'priority ASC, id ASC',
-    // Attaching a source publishes the episode immediately.
-    after: (row) => publishSourcedEpisodes(row.episode_id) });
+    // Attaching a source publishes the episode immediately and queues
+    // background AI scene-cut analysis (never blocks publish/playback).
+    after: (row) => { publishSourcedEpisodes(row.episode_id); analyze.onSourceLinked(row); } });
 const subtitleCrud = crud('subtitles',
   ['episode_id', 'language', 'format', 'url', 'offset_ms', 'enabled'],
   { required: ['episode_id', 'language', 'url'], filters: ['episode_id'], stamps: ['created_at'] });
@@ -495,6 +511,11 @@ const uploads = require('./uploads').createUploads({
   uploadDir: UPLOAD_DIR, media, maxBytes: MAX_UPLOAD_BYTES,
   mimeFor: (name) => MIME[path.extname(name).toLowerCase()] || 'application/octet-stream',
 });
+// Support / complaints («الشكاوى والبلاغات») — additive, see src/support.js.
+const support = require('./support')({ db, now, audit, send, err, readJson, requirePerm,
+  fcm, uploads, publicBaseUrl: PUBLIC_BASE_URL });
+// Viewer reviews/comments + Arabic synopsis translation — additive, see src/social.js.
+const social = require('./social')({ db, now, send, err, readJson });
 const server = http.createServer(async (req, res) => {
   stats.requests++;
   const url = new URL(req.url, 'http://localhost');
@@ -502,7 +523,8 @@ const server = http.createServer(async (req, res) => {
   // Any successful admin mutation → debounced DB snapshot within
   // seconds, so a deploy can never again land in the 5-minute window
   // and wipe the admin account/catalog (live incident 2026-12-12).
-  if (req.method !== 'GET' && p.startsWith('/api/admin/')) {
+  if (req.method !== 'GET' && (p.startsWith('/api/admin/') || p.startsWith('/api/public/support/') ||
+      p.startsWith('/api/public/anime/') || p === '/api/public/synopsis-ar')) {
     res.on('finish', () => {
       if (res.statusCode >= 200 && res.statusCode < 300) persistence.scheduleSnapshot(2000);
     });
@@ -512,7 +534,7 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'OPTIONS') return send(res, 200, { ok: true });
     if (p === '/' || p === '/api/health') {
-      return send(res, 200, { service: 'nirav-anime-server', status: 'ok', version: '1.1.0',
+      return send(res, 200, { service: 'nirav-anime-server', status: 'ok', version: '1.2.0',
         setupRequired: db.prepare('SELECT COUNT(*) c FROM admins').get().c === 0,
         maintenance: getSetting('maintenance_mode', '0') === '1',
         push: { configured: fcm.configured(),
@@ -520,6 +542,7 @@ const server = http.createServer(async (req, res) => {
           lastPush: fcm.lastPush() },
         backup: persistence.getStatus(),
         media: media.getStatus(),
+        analysis: analyze.getStatus(),
         upload: { chunked: true, chunkBytes: 8 * 1024 * 1024,
           maxUploadBytes: MAX_UPLOAD_BYTES } });
     }
@@ -578,6 +601,8 @@ const server = http.createServer(async (req, res) => {
     // ================= PUBLIC API (viewer app) =================
     if (await appstate.handlePublic(req, res, p)) return;
     if (await automation.handlePublic(req, res, p, q)) return;
+    if (await support.handlePublic(req, res, p, q)) return;
+    if (await social.handlePublic(req, res, p, q)) return;
     if (p === '/api/public/homepage' && req.method === 'GET') {
       const sections = db.prepare('SELECT * FROM homepage_sections WHERE visible=1 ORDER BY sort_order').all();
       const raw = sections.map((s) => {
@@ -819,9 +844,11 @@ const server = http.createServer(async (req, res) => {
       if (meAdmin && meAdmin.must_change_password === 1 &&
           !['/api/admin/me', '/api/admin/change-password', '/api/admin/logout-all'].includes(p))
         return err(res, 403, 'must_change_password');
+      if (await support.handleAdmin(req, res, p, q)) return;
       if (await appstate.handleAdmin(req, res, p)) return;
       if (await ai.handleAdmin(req, res, p, q)) return;
       if (await automation.handleAdmin(req, res, p, q)) return;
+      if (await analyze.handleAdmin(req, res, p, q)) return;
       if (p === '/api/admin/me' && req.method === 'GET') {
         const a = requirePerm(req, res, 'dashboard'); if (!a) return;
         return send(res, 200, { id: a.id, username: a.username, email: a.email, role: a.role,
@@ -910,7 +937,9 @@ const server = http.createServer(async (req, res) => {
       // init -> PUT chunk/:index (retry/resume safe) -> complete.
       // Re-init with same filename+size resumes the same session.
       if (p === '/api/admin/upload/init' && req.method === 'POST') {
-        const a = requirePerm(req, res, 'upload'); if (!a) return;
+        const a = authAdmin(req);
+        if (!a) return err(res, 401, 'unauthorized');
+        if (!can(a, 'upload') && !can(a, 'support')) return err(res, 403, 'forbidden');
         const b = await readJson(req);
         try {
           return send(res, 201, uploads.init({ filename: b.filename,
@@ -921,7 +950,9 @@ const server = http.createServer(async (req, res) => {
         const mUp = /^\/api\/admin\/upload\/([a-f0-9]{24})(?:\/(chunk)\/(\d+)|\/(complete))?$/.exec(p);
         if (mUp && (req.method === 'GET' || req.method === 'PUT' ||
                     req.method === 'POST' || req.method === 'DELETE')) {
-          const a = requirePerm(req, res, 'upload'); if (!a) return;
+          const a = authAdmin(req);
+          if (!a) return err(res, 401, 'unauthorized');
+          if (!can(a, 'upload') && !can(a, 'support')) return err(res, 403, 'forbidden');
           try {
             if (req.method === 'GET') return send(res, 200, uploads.getStatus(mUp[1], a.id));
             if (req.method === 'DELETE') return send(res, 200, uploads.abort(mUp[1], a.id));
@@ -931,6 +962,7 @@ const server = http.createServer(async (req, res) => {
               const base = PUBLIC_BASE_URL || `http://${req.headers.host}`;
               const result = await uploads.complete(mUp[1], a.id, base);
               audit(a, 'upload', result.file, 'ok', ip);
+              analyze.noteUploadedMedia(result.file, result.url);
               return send(res, 201, result);
             }
             return err(res, 404, 'unknown upload route');
@@ -940,11 +972,14 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/admin/upload' && req.method === 'POST') {
         // Legacy single-POST (small files / old clients): streamed to
         // disk, never buffered in RAM, then moved to B2 like chunks.
-        const a = requirePerm(req, res, 'upload'); if (!a) return;
+        const a = authAdmin(req);
+        if (!a) return err(res, 401, 'unauthorized');
+        if (!can(a, 'upload') && !can(a, 'support')) return err(res, 403, 'forbidden');
         const base = PUBLIC_BASE_URL || `http://${req.headers.host}`;
         try {
           const result = await uploads.legacyUpload(req, q.filename || 'file.bin', base);
           audit(a, 'upload', result.file, 'ok', ip);
+          analyze.noteUploadedMedia(result.file, result.url);
           return send(res, 201, result);
         } catch (e) { return err(res, e.status || 500, e.message); }
       }
@@ -1282,7 +1317,9 @@ const server = http.createServer(async (req, res) => {
         const ep = db.prepare('SELECT id FROM episodes WHERE id=?').get(m[1]);
         if (!ep) return err(res, 404, 'episode not found');
         if (req.method === 'GET')
-          return send(res, 200, { items: skipSegmentsFor(ep.id) });
+          return send(res, 200, { items: db.prepare(
+            'SELECT * FROM episode_skip_segments WHERE episode_id=? ORDER BY start_sec, id')
+            .all(ep.id).map(segmentView) });
         if (req.method === 'POST') {
           const b = await readJson(req);
           const startSec = Number(b.startSec !== undefined ? b.startSec : b.start_sec);
@@ -1295,8 +1332,8 @@ const server = http.createServer(async (req, res) => {
             return err(res, 400, 'require 0 <= startSec < endSec (seconds)');
           if (!SKIP_SEGMENT_TYPES.includes(type))
             return err(res, 400, `type must be one of: ${SKIP_SEGMENT_TYPES.join(', ')}`);
-          const info = db.prepare(`INSERT INTO episode_skip_segments(episode_id,start_sec,end_sec,type,label,created_at)
-            VALUES(?,?,?,?,?,?)`).run(ep.id, startSec, endSec, type, label, now());
+          const info = db.prepare(`INSERT INTO episode_skip_segments(episode_id,start_sec,end_sec,type,label,source,status,reviewed,created_at,updated_at)
+            VALUES(?,?,?,?,?,'manual','approved',1,?,?)`).run(ep.id, startSec, endSec, type, label, now(), now());
           audit(a, 'skip_segments.create', `episode:${ep.id} segment:${info.lastInsertRowid} ${startSec}-${endSec} ${type}`, 'ok', ip);
           const row = db.prepare('SELECT * FROM episode_skip_segments WHERE id=?').get(info.lastInsertRowid);
           return send(res, 201, segmentView(row));
@@ -1412,4 +1449,4 @@ function start(port = PORT) {
 }
 if (require.main === module) start();
 try { require('./persistence').startBackups(db, DATA_DIR); } catch (e) { console.error('[persistence]', e.message); }
-module.exports = { server, db, automation, ai, appstate, fcm, media, uploads, start };
+module.exports = { server, db, automation, ai, appstate, support, social, fcm, media, uploads, analyze, start };

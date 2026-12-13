@@ -6,7 +6,12 @@ services:
     name: nirav-anime-server
     runtime: node
     plan: free
-    buildCommand: ""
+    # Static ffmpeg for AI scene-cut analysis («قسم القص والحجب»);
+    # the script never fails the deploy (analysis degrades to
+    # no_ffmpeg + lazy runtime fetch). NOTE: if this service was
+    # created manually (not via Blueprint), set the same build
+    # command in the Render dashboard for it to take effect.
+    buildCommand: "bash scripts/fetch-ffmpeg.sh"
     startCommand: node src/boot.js
     healthCheckPath: /api/health
     envVars:

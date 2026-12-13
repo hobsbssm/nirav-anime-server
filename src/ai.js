@@ -390,6 +390,7 @@ module.exports = function createAi(ctx) {
         const kind = a.kind || (/\.m3u8(\?|$)/i.test(a.url) ? 'hls' : /\.mpd(\?|$)/i.test(a.url) ? 'dash' : 'direct');
         const info = db.prepare(`INSERT INTO sources(episode_id,server_name,url,kind,quality,created_at,updated_at)
           VALUES(?,?,?,?,?,?,?)`).run(a.episode_id, a.server_name, a.url, kind, a.quality || '720p', now(), now());
+        if (ctx.onSourceCreated) try { ctx.onSourceCreated({ episode_id: a.episode_id, url: a.url }); } catch {}
         db.prepare("UPDATE episodes SET state='published',updated_at=? WHERE id=? AND state IN ('pending_source','review')")
           .run(now(), a.episode_id);
         return { source_id: Number(info.lastInsertRowid) };
@@ -461,6 +462,7 @@ module.exports = function createAi(ctx) {
           const kind = /\.m3u8(\?|$)/i.test(a.url) ? 'hls' : 'direct';
           const info = db.prepare(`INSERT INTO sources(episode_id,server_name,url,kind,quality,created_at,updated_at)
             VALUES(?,?,?,?,?,?,?)`).run(ep.id, 'NIRAV', a.url, kind, a.quality || '720p', now(), now());
+          if (ctx.onSourceCreated) try { ctx.onSourceCreated({ episode_id: ep.id, url: a.url }); } catch {}
           source = db.prepare('SELECT * FROM sources WHERE id=?').get(info.lastInsertRowid);
         }
         db.prepare("UPDATE episodes SET state='published',updated_at=? WHERE id=?").run(now(), ep.id);

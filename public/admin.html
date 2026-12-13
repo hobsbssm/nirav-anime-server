@@ -278,6 +278,15 @@ td input[type=checkbox],th input[type=checkbox]{width:auto;accent-color:var(--re
     <div id="delList" style="margin-top:10px"></div>
   </details>
 
+
+  <details class="card" id="protectionPanel">
+    <summary>✂️ قسم القص والحجب</summary>
+    <p style="color:var(--muted);font-size:13.5px;line-height:1.9">الذكاء الاصطناعي يحلّل كل حلقة قبل النشر ويقصّ المشاهد الجنسية/المخلّة فقط — الحلقة نفسها ما تُحجب أبدًا وتشتغل عادي، والمشهد يُتخطّى تلقائيًا عند المشاهدين. المقاطع الواثقة تُطبَّق مباشرة، والمشكوك فيها تنتظر اعتمادك هنا.</p>
+    <div id="protectionMeta" style="color:var(--muted);font-size:13px;margin-bottom:8px"></div>
+    <button class="btn ghost small" id="protectionRefresh">تحديث</button>
+    <div id="protectionList" style="margin-top:10px"></div>
+  </details>
+
   <details class="card">
     <summary>أدوات سريعة (إشعار للمستخدمين — الصلاة والصيانة)</summary>
     <div class="grid2" style="margin-top:14px">
@@ -585,6 +594,85 @@ $('delList').addEventListener('click', async (e) => {
     btn.disabled = false; btn.textContent = '🗑 حذف';
     showUploadBanner('ما انحذف: ' + err.message, true);
   }
+});
+
+
+/* ---------- AI scene-cut section («قسم القص والحجب») ---------- */
+const ANALYSIS_STATUS_AR = { queued: 'بانتظار التحليل', analyzing: 'جارٍ التحليل…',
+  done: 'اكتمل التحليل ✓', failed: 'فشل التحليل', no_ffmpeg: 'ffmpeg غير متاح في السيرفر',
+  no_key: 'مفتاح Gemini غير مضبوط' };
+async function loadProtection() {
+  const list = $('protectionList');
+  try {
+    const r = await api('GET', '/api/admin/protection');
+    $('protectionMeta').textContent =
+      `ffmpeg: ${r.ffmpeg ? 'متاح ✓' : 'غير متاح'} · Gemini: ${r.geminiConfigured ? 'مضبوط ✓' : 'غير مضبوط'}` +
+      (r.pendingMedia ? ` · ملفات مرفوعة بانتظار الربط: ${r.pendingMedia}` : '');
+    const items = r.items || [];
+    list.innerHTML = items.length ? items.map((it) => {
+      const an = it.analysis;
+      const status = an ? (ANALYSIS_STATUS_AR[an.status] || an.status) : 'لم تُحلَّل بعد';
+      const segs = (it.segments || []).map((seg) => `
+        <div class="catitem">
+          <img data-frame="${it.episodeId}:${seg.startSec}" alt="" style="width:80px;height:45px;object-fit:cover;border-radius:6px;background:#26262E">
+          <span dir="ltr">${fmtTime(seg.startSec)} ← ${fmtTime(seg.endSec)}</span>
+          <span class="badge ${seg.status === 'approved' ? '' : 'bad'}">${seg.status === 'approved' ? 'مُطبَّق ✓' : 'بانتظار الاعتماد'}</span>
+          <span style="color:var(--muted);font-size:12.5px">${seg.source === 'ai' ? 'ذكاء اصطناعي' : 'يدوي'}${seg.confidence != null ? ' · ثقة ' + Math.round(seg.confidence * 100) + '٪' : ''} ${escapeHtml(seg.label || '')}</span>
+          ${seg.status !== 'approved' ? `<button class="btn small" data-prot-approve="${seg.id}">اعتماد</button>` : ''}
+          <button class="btn ghost small" data-prot-adjust="${seg.id}" data-start="${seg.startSec}" data-end="${seg.endSec}">تعديل الوقت</button>
+          <button class="btn ghost small" data-prot-del="${seg.id}">حذف</button>
+        </div>`).join('');
+      return `<div style="border-bottom:1px solid var(--line);padding:10px 0">
+        <b>${escapeHtml(it.animeTitle)} — الحلقة ${it.episodeNumber}</b>
+        <span class="badge">${escapeHtml(status)}</span>
+        ${an && an.error ? `<div style="color:var(--bad);font-size:12.5px">${escapeHtml(an.error)}</div>` : ''}
+        ${an && an.status === 'done' ? `<div style="color:var(--muted);font-size:12.5px">إطارات مفحوصة: ${an.framesTotal} · مقاطع مقصوصة: ${an.segmentsFound}</div>` : ''}
+        <button class="btn ghost small" data-prot-analyze="${it.episodeId}" ${it.hasSource ? '' : 'disabled'}>إعادة التحليل</button>
+        ${segs || '<div style="color:var(--muted);font-size:13px;margin-top:6px">لا مقاطع مقصوصة.</div>'}
+      </div>`;
+    }).join('') : '<p style="color:var(--muted)">لا حلقات بعد — ارفع حلقة وسيبدأ التحليل تلقائيًا.</p>';
+    // Frame thumbnails need the auth header: fetch as blob.
+    list.querySelectorAll('img[data-frame]').forEach(async (img) => {
+      const [ep, t] = img.dataset.frame.split(':');
+      try {
+        const r2 = await fetch(`/api/admin/protection/episodes/${ep}/frame?t=${t}`,
+          { headers: { Authorization: 'Bearer ' + token } });
+        if (r2.ok) img.src = URL.createObjectURL(await r2.blob());
+      } catch {}
+    });
+  } catch (e) {
+    list.innerHTML = '<p class="err">' + escapeHtml(e.message) + '</p>';
+  }
+}
+$('protectionPanel').addEventListener('toggle', (e) => { if (e.target.open) loadProtection(); });
+$('protectionRefresh').onclick = loadProtection;
+$('protectionList').addEventListener('click', async (e) => {
+  const btn = e.target.closest('button'); if (!btn) return;
+  try {
+    if (btn.dataset.protAnalyze) {
+      await api('POST', `/api/admin/protection/episodes/${btn.dataset.protAnalyze}/analyze`, {});
+      showUploadBanner('بدأ تحليل الحلقة في الخلفية — الحلقة تشتغل عادي والمقاطع تُطبَّق عند اكتماله ✓');
+    } else if (btn.dataset.protApprove) {
+      await api('POST', `/api/admin/protection/segments/${btn.dataset.protApprove}/approve`, {});
+      showUploadBanner('اعتُمد المقطع وسيُقصّ عند المشاهدين ✓');
+    } else if (btn.dataset.protAdjust) {
+      const start = prompt('بداية المقطع (mm:ss أو ثواني):', fmtTime(Number(btn.dataset.start)));
+      if (start === null) return;
+      const end = prompt('نهاية المقطع (mm:ss أو ثواني):', fmtTime(Number(btn.dataset.end)));
+      if (end === null) return;
+      const startSec = parseTime(start), endSec = parseTime(end);
+      if (startSec == null || endSec == null || endSec <= startSec)
+        throw new Error('وقت غير صحيح — النهاية لازم تكون بعد البداية');
+      await api('PATCH', `/api/admin/protection/segments/${btn.dataset.protAdjust}`,
+        { startSec, endSec });
+      showUploadBanner('عُدّل وقت المقطع ✓');
+    } else if (btn.dataset.protDel) {
+      if (!confirm('حذف هذا المقطع؟ المشهد سيظهر عند المشاهدين.')) return;
+      await api('DELETE', `/api/admin/protection/segments/${btn.dataset.protDel}`);
+      showUploadBanner('حُذف المقطع ✓');
+    } else return;
+    await loadProtection();
+  } catch (err) { showUploadBanner('ما تم: ' + err.message, true); }
 });
 
 /* ---------- auth ---------- */
