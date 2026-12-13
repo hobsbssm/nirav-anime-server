@@ -15,6 +15,17 @@
  * B2 media storage; if B2 is unreachable the file stays on local disk
  * and the upload still succeeds (never fail at 100% again).
  * The legacy single-POST endpoint also streams to disk now.
+ *
+ * B2 download-bandwidth fix (2026-12-13): Backblaze's free cap is
+ * 1 GB/day of downloads and episodes are ~367 MB, yet cut analysis
+ * was re-downloading the file we had JUST uploaded (finalize deleted
+ * the local copy, so ffmpeg read through the /media B2 proxy).
+ * Now a B2-backed VIDEO keeps its local copy (marked in
+ * .analysis-cache/) until cut analysis completes; analyze.js reads
+ * the local file and deletes it afterwards (TTL sweep bounds copies
+ * whose analysis never runs). Non-videos are still deleted at once,
+ * and a local-only file (B2 failed/unconfigured) is NEVER marked,
+ * so it can never be swept — it is the only copy.
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -29,6 +40,46 @@ const sanitize = (name) =>
   path.basename(String(name || 'file.bin')).replace(/[^\w.\- ]/g, '_') || 'file.bin';
 const storedName = (filename) =>
   `${Date.now()}-${crypto.randomBytes(4).toString('hex')}-${sanitize(filename)}`;
+
+// ---- retained-local convention (shared with analyze.js) ----
+// A marker file means: "permanent copy is safely in B2; the local
+// file at uploadDir/<name> is a disposable cache for cut analysis
+// (and, until then, local /media playback)". No marker = local file
+// may be the ONLY copy and must never be deleted by analysis/sweep.
+const VIDEO_RE = /\.(mp4|mkv|webm|mov|m4v)$/i;
+const markerDirFor = (uploadDir) => path.join(uploadDir, '.analysis-cache');
+const markerPathFor = (uploadDir, name) =>
+  path.join(markerDirFor(uploadDir), path.basename(String(name)) + '.json');
+function markB2Backed(uploadDir, name) {
+  fs.mkdirSync(markerDirFor(uploadDir), { recursive: true });
+  fs.writeFileSync(markerPathFor(uploadDir, name),
+    JSON.stringify({ name: path.basename(String(name)), at: Date.now() }));
+}
+function isB2BackedLocal(uploadDir, name) {
+  try { return fs.existsSync(markerPathFor(uploadDir, name)); }
+  catch { return false; }
+}
+/** Delete a retained local copy + its marker. No-op without marker. */
+function releaseRetainedLocal(uploadDir, name) {
+  if (!isB2BackedLocal(uploadDir, name)) return false;
+  fs.rmSync(path.join(uploadDir, path.basename(String(name))), { force: true });
+  fs.rmSync(markerPathFor(uploadDir, name), { force: true });
+  return true;
+}
+/** Retained copies on disk: [{name, at}] (at = retain timestamp ms). */
+function listRetainedLocal(uploadDir) {
+  let files = [];
+  try { files = fs.readdirSync(markerDirFor(uploadDir)); } catch { return []; }
+  const out = [];
+  for (const f of files) {
+    if (!f.endsWith('.json')) continue;
+    try {
+      const m = JSON.parse(fs.readFileSync(path.join(markerDirFor(uploadDir), f), 'utf8'));
+      if (m && m.name) out.push({ name: m.name, at: Number(m.at) || 0 });
+    } catch { /* corrupt marker: leave it, never guess-delete media */ }
+  }
+  return out;
+}
 
 class UploadError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -155,11 +206,22 @@ function createUploads({ uploadDir, media, maxBytes, mimeFor }) {
     return statusView(meta);
   }
 
-  /** Move a finished local file to B2; local fallback never fails. */
-  async function finalize(localPath, stored, size) {
+  /**
+   * Move a finished local file to B2; local fallback never fails.
+   * Videos keep a marked local copy for cut analysis (see header)
+   * unless opts.retainForAnalysis === false (e.g. support clips,
+   * which are never analyzed).
+   */
+  async function finalize(localPath, stored, size, opts = {}) {
     if (media && media.configured()) {
       try {
         await media.putFile(localPath, stored, mimeFor ? mimeFor(stored) : undefined);
+        if (opts.retainForAnalysis !== false && VIDEO_RE.test(stored)) {
+          const dest = path.join(uploadDir, stored);
+          if (localPath !== dest) fs.renameSync(localPath, dest);
+          markB2Backed(uploadDir, stored);
+          return { storage: 'b2', bytes: size, localRetained: true };
+        }
         fs.rmSync(localPath, { force: true });
         return { storage: 'b2', bytes: size };
       } catch (e) {
@@ -212,6 +274,7 @@ function createUploads({ uploadDir, media, maxBytes, mimeFor }) {
     const fin = await finalize(assembled, meta.stored, meta.size);
     const result = { ok: true, file: meta.stored, bytes: meta.size,
       storage: fin.storage, ...(fin.mediaError ? { mediaError: fin.mediaError } : {}),
+      ...(fin.localRetained ? { localRetained: true } : {}),
       url: `${baseUrl}/media/${encodeURIComponent(meta.stored)}` };
     meta.result = result;
     writeMeta(meta);
@@ -228,18 +291,20 @@ function createUploads({ uploadDir, media, maxBytes, mimeFor }) {
   }
 
   /** Legacy single-POST upload, streamed to disk (no RAM buffering). */
-  async function legacyUpload(req, filename, baseUrl, limitBytes) {
+  async function legacyUpload(req, filename, baseUrl, limitBytes, opts = {}) {
     const stored = storedName(filename);
     const tmp = path.join(uploadDir, stored + '.part');
     const size = await streamToFile(req, tmp,
       limitBytes ? Math.min(limitBytes, maxBytes) : maxBytes);
-    const fin = await finalize(tmp, stored, size);
+    const fin = await finalize(tmp, stored, size, opts);
     return { ok: true, file: stored, bytes: size, storage: fin.storage,
       ...(fin.mediaError ? { mediaError: fin.mediaError } : {}),
+      ...(fin.localRetained ? { localRetained: true } : {}),
       url: `${baseUrl}/media/${encodeURIComponent(stored)}` };
   }
 
   return { init, getStatus, writeChunk, complete, abort, legacyUpload };
 }
 
-module.exports = { createUploads, UploadError, DEFAULT_CHUNK };
+module.exports = { createUploads, UploadError, DEFAULT_CHUNK, VIDEO_RE,
+  markB2Backed, isB2BackedLocal, releaseRetainedLocal, listRetainedLocal };

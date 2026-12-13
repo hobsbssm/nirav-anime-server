@@ -4,8 +4,9 @@
    in RAM on Render free (~512 MB).
    This test uploads a real 400 MB file in 8 MB chunks against a mock
    B2 (S3) endpoint and asserts: flat memory, resume after a missing
-   chunk, assembly integrity, B2 move (local copy deleted), and Range
-   playback proxied from B2. */
+   chunk, assembly integrity, B2 move (video local copy RETAINED for
+   cut analysis — B2 download-bandwidth fix — then Range playback
+   proxied from B2 once the retained copy is released). */
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -150,8 +151,13 @@ function putChunk(id, index, file, offset, len, token) {
   check('complete: published to B2 storage',
     r.status === 201 && r.json.storage === 'b2' && r.json.bytes === SIZE, r.text);
   const stored = r.json.file;
-  check('local copy removed after B2 move',
-    !fs.existsSync(path.join(tmp, 'data', 'uploads', stored)));
+  // Bandwidth fix: the just-uploaded video stays local (marked) so
+  // cut analysis reads it from disk instead of re-downloading from B2.
+  check('video local copy retained + marked after B2 move',
+    r.json.localRetained === true &&
+    fs.existsSync(path.join(tmp, 'data', 'uploads', stored)) &&
+    fs.existsSync(path.join(tmp, 'data', 'uploads', '.analysis-cache',
+      stored + '.json')));
   const b2file = objects.get(`nirav-backup/media/${stored}`);
   check('object exists in B2 bucket under media/', !!b2file);
   const b2Hash = await new Promise((resolve) => {
@@ -165,12 +171,25 @@ function putChunk(id, index, file, offset, len, token) {
   console.log(`  memory: rss start ${Math.round(rss0 / 1048576)}MB peak ${Math.round(rssPeak / 1048576)}MB growth ${growthMB}MB for 400MB upload`);
   check('memory stays flat (<150MB growth for 400MB file)', growthMB < 150);
 
-  // Range playback proxied from B2 (byte at offset 17*8MB = block 136 -> 136%251)
+  // Range playback: retained local copy serves first (no B2 download);
+  // after analysis releases it, Range proxies from B2. Byte at offset
+  // 17*8MB = block 136 -> 136%251.
   const off = 17 * CH + 12345;
+  const rangeLocal = await fetch(`${base}/media/${encodeURIComponent(stored)}`,
+    { headers: { Range: `bytes=${off}-${off + 99}` } });
+  const rangeLocalBuf = Buffer.from(await rangeLocal.arrayBuffer());
+  check('Range request served from retained local copy with correct bytes',
+    rangeLocal.status === 206 && rangeLocalBuf.length === 100 &&
+    rangeLocalBuf.every((b) => b === (Math.floor(off / 1048576) % 251)),
+    `status=${rangeLocal.status} len=${rangeLocalBuf.length}`);
+  // Simulate post-analysis release, then B2 proxy must take over.
+  fs.rmSync(path.join(tmp, 'data', 'uploads', stored), { force: true });
+  fs.rmSync(path.join(tmp, 'data', 'uploads', '.analysis-cache',
+    stored + '.json'), { force: true });
   const rangeRes = await fetch(`${base}/media/${encodeURIComponent(stored)}`,
     { headers: { Range: `bytes=${off}-${off + 99}` } });
   const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
-  check('Range request proxied from B2 with correct bytes',
+  check('Range request proxied from B2 after local release, correct bytes',
     rangeRes.status === 206 && rangeBuf.length === 100 &&
     rangeBuf.every((b) => b === (Math.floor(off / 1048576) % 251)),
     `status=${rangeRes.status} len=${rangeBuf.length}`);
@@ -185,6 +204,9 @@ function putChunk(id, index, file, offset, len, token) {
   check('legacy single-POST streams + lands in B2',
     legacy.status === 201 && legacyJson.storage === 'b2' && legacyJson.bytes === 5000,
     JSON.stringify(legacyJson));
+  check('non-video local copy still removed after B2 move (not retained)',
+    !legacyJson.localRetained &&
+    !fs.existsSync(path.join(tmp, 'data', 'uploads', legacyJson.file)));
 
   console.log(`\nchunked-upload: ${passed} passed, ${failed} failed`);
   server.close(); s3.close(); fs.rmSync(tmp, { recursive: true, force: true });

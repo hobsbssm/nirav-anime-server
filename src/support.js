@@ -192,7 +192,10 @@ module.exports = function createSupport(ctx) {
       }
       const base = publicBaseUrl || `http://${req.headers.host}`;
       try {
-        const result = await uploads.legacyUpload(req, filename, base, limit);
+        // Support clips are never cut-analyzed: don't retain a local
+        // copy after the B2 move (see uploads.js bandwidth fix).
+        const result = await uploads.legacyUpload(req, filename, base, limit,
+          { retainForAnalysis: false });
         if (!result.bytes) { err(res, 400, 'الملف فارغ'); return true; }
         send(res, 201, { url: result.url, mediaType, mediaName: filename, bytes: result.bytes });
       } catch (e) {

@@ -41,11 +41,22 @@
  * Hooks: upload-complete records the media name as pending; when a
  * source links that media (or any source is attached to an episode),
  * analysis queues automatically. Manual re-analyze via admin API.
+ *
+ * B2 bandwidth (2026-12-13): uploads keep a marked local copy of a
+ * B2-backed video until analysis completes (uploads.js), so ffmpeg
+ * reads the local file here — never the /media B2 proxy — whenever
+ * that copy exists. On 'done' the retained copy is deleted (the B2
+ * object is the permanent one); failed/no_key/no_ffmpeg keep it for
+ * a retry, bounded by a TTL sweep so the ephemeral disk can't fill.
+ * A local file WITHOUT the B2 marker is the only copy and is never
+ * deleted here.
  */
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
+const { isB2BackedLocal, releaseRetainedLocal, listRetainedLocal } =
+  require('./uploads');
 
 const SAMPLE_SEC = 2;          // coarse sampling step
 const REFINE_STEP_SEC = 0.5;   // boundary refinement step
@@ -186,6 +197,11 @@ function createAnalyze(ctx, deps = {}) {
   const batchFrames = Math.max(4, parseInt(env.ANALYSIS_BATCH_FRAMES || '40', 10) || 40);
   const retryMs = deps.retryMs ?? (parseInt(env.ANALYSIS_RETRY_MS || '15000', 10) || 0);
   const ffmpegTimeoutMs = parseInt(env.ANALYSIS_FFMPEG_TIMEOUT_MS || String(45 * 60 * 1000), 10);
+  // Retained local copies whose analysis never completes (no source
+  // linked, no key, repeated failure) are swept after this long; the
+  // B2 object remains, analysis then falls back to the /media proxy.
+  const retainedTtlMs = deps.retainedTtlMs ??
+    (parseInt(env.ANALYSIS_LOCAL_TTL_HOURS || '48', 10) || 48) * 60 * 60 * 1000;
 
   // ---- schema (additive; restored snapshots gain it on boot) ----
   db.exec(`
@@ -463,8 +479,12 @@ function createAnalyze(ctx, deps = {}) {
     const name = mediaNameFromUrl(best.url);
     if (name) {
       const local = path.join(uploadDir, path.basename(name));
+      // Retained upload copy (or local-only storage): ffmpeg reads
+      // the local file, NEVER the /media B2 proxy, while it exists —
+      // re-downloading a just-uploaded episode burned the free
+      // 1 GB/day B2 download cap.
       if (fs.existsSync(local))
-        return { input: local, mediaName: name, sourceUrl: best.url };
+        return { input: local, mediaName: name, sourceUrl: best.url, local: true };
       // Permanent copy is in B2; ffmpeg range-seeks through our own
       // /media proxy (or the stored URL if it is already absolute).
       const base = (ctx.publicBaseUrl || '').replace(/\/$/, '');
@@ -472,6 +492,46 @@ function createAnalyze(ctx, deps = {}) {
         mediaName: name, sourceUrl: best.url };
     }
     return { input: best.url, mediaName: null, sourceUrl: best.url };
+  }
+
+  // ---- retained local copies (B2 bandwidth fix) ----
+  /** True while another episode still needs this media analyzed. */
+  function mediaStillNeeded(name, exceptEpisodeId) {
+    try {
+      return !!db.prepare(`SELECT 1 FROM episode_analysis
+        WHERE media_name=? AND status IN ('queued','analyzing')
+          AND episode_id<>? LIMIT 1`).get(name, exceptEpisodeId || -1);
+    } catch { return false; }
+  }
+  /**
+   * Delete the retained local copy after a completed analysis.
+   * Only marked (B2-backed) copies are touched; a local-only file
+   * is the sole copy and always survives.
+   */
+  function releaseAfterAnalysis(resolved, episodeId) {
+    if (!resolved || !resolved.local || !resolved.mediaName || !uploadDir) return;
+    if (!isB2BackedLocal(uploadDir, resolved.mediaName)) return;
+    if (mediaStillNeeded(resolved.mediaName, episodeId)) return;
+    if (releaseRetainedLocal(uploadDir, resolved.mediaName))
+      console.log('[analyze] local copy removed after analysis:', resolved.mediaName);
+  }
+  /**
+   * Bound retained copies whose analysis never completes: delete
+   * marked copies older than the TTL (never one being analyzed or
+   * queued). Orphan markers (file already gone) are cleaned too.
+   */
+  function sweepRetainedLocal(nowMs = Date.now()) {
+    if (!uploadDir) return 0;
+    let removed = 0;
+    for (const { name, at } of listRetainedLocal(uploadDir)) {
+      const file = path.join(uploadDir, path.basename(name));
+      const orphan = !fs.existsSync(file);
+      if (!orphan && nowMs - at < retainedTtlMs) continue;
+      if (!orphan && mediaStillNeeded(name, -1)) continue;
+      if (releaseRetainedLocal(uploadDir, name)) removed++;
+    }
+    if (removed) console.log('[analyze] swept', removed, 'retained local copies');
+    return removed;
   }
 
   // ---- queue / worker ----
@@ -520,15 +580,20 @@ function createAnalyze(ctx, deps = {}) {
 
   async function analyzeEpisode(episodeId) {
     setAnalysis(episodeId, { status: 'analyzing', started_at: now(), error: null });
+    let resolved = null;
     const finish = (status, fields = {}) => {
       setAnalysis(episodeId, { status, finished_at: now(), ...fields });
+      // Completed analysis frees the retained local copy (B2 holds
+      // the permanent object). Failures keep it for a local retry;
+      // the TTL sweep bounds it if no retry ever comes.
+      if (status === 'done') releaseAfterAnalysis(resolved, episodeId);
       if (ctx.onChanged) try { ctx.onChanged(); } catch { /* snapshot best effort */ }
       return db.prepare('SELECT * FROM episode_analysis WHERE episode_id=?').get(episodeId);
     };
     try {
       if (!geminiKey() && !deps.classifyImpl)
         return finish('no_key', { error: 'GEMINI_API_KEY غير مضبوط في السيرفر' });
-      const resolved = episodeInput(episodeId);
+      resolved = episodeInput(episodeId);
       if (!resolved)
         return finish('failed', { error: 'الحلقة بدون مصدر فيديو' });
       const ffmpeg = deps.extractImpl ? 'mock' : await ensureFfmpeg();
@@ -795,15 +860,24 @@ function createAnalyze(ctx, deps = {}) {
       'SELECT status, COUNT(*) c FROM episode_analysis GROUP BY status').all();
     return { geminiConfigured: !!geminiKey() || !!deps.classifyImpl,
       ffmpeg: ffmpegPath === null || ffmpegPath === undefined ? null : !!ffmpegPath,
+      retainedLocal: uploadDir ? listRetainedLocal(uploadDir).length : 0,
       byStatus: Object.fromEntries(counts.map((r) => [r.status, r.c])) };
   }
 
   // Warm the ffmpeg probe + resume queued work after a restart.
   resolveFfmpeg().catch(() => {});
+  try { sweepRetainedLocal(); } catch { /* best effort */ }
+  if (workerEnabled) {
+    const sweepTimer = setInterval(() => {
+      try { sweepRetainedLocal(); } catch { /* best effort */ }
+    }, 60 * 60 * 1000);
+    sweepTimer.unref?.();
+  }
   schedulePump();
 
   return { handleAdmin, noteUploadedMedia, onSourceLinked, queueEpisode,
     analyzeEpisode, pump, getStatus, segmentView, analysisView,
+    sweepRetainedLocal,
     _internals: { classifyFrames, extractFrames, episodeInput, storeSegments } };
 }
 

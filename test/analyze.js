@@ -10,6 +10,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const analyze = require('../src/analyze');
+const uploads = require('../src/uploads');
 
 let passed = 0, failed = 0;
 function check(name, cond, extra) {
@@ -245,6 +246,92 @@ const mockClassify = async (frames) => frames
     const row = db.prepare('SELECT status FROM episode_analysis WHERE episode_id=1').get();
     check('source link clears pending + queues analysis',
       pending === 0 && row && row.status === 'queued', JSON.stringify(row));
+  }
+
+  // B2 bandwidth fix: retained local copy is read (never the /media
+  // proxy) and removed after a completed analysis; an unmarked
+  // local-only file (sole copy) survives; failure keeps the copy
+  // for a local retry; the TTL sweep bounds copies never analyzed.
+  {
+    const mk = (db, tmp, deps) => analyze.createAnalyze({
+      db, now, audit: () => {}, send: () => {}, err: () => {},
+      readJson: async () => ({}), requirePerm: () => null,
+      uploadDir: tmp, dataDir: tmp, publicBaseUrl: 'https://srv',
+    }, { env: { ANALYSIS_WORKER: 'off', GEMINI_API_KEY: 'test-key' },
+         retryMs: 0, probeImpl: async () => 240, ...deps });
+
+    // marked (B2-backed) retained copy -> local read + deleted on done
+    {
+      const db = freshDb();
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nirav-retain-'));
+      const local = path.join(tmp, 'ep1.mp4');
+      fs.writeFileSync(local, Buffer.alloc(1024, 7));
+      uploads.markB2Backed(tmp, 'ep1.mp4');
+      const inputs = [];
+      const az = mk(db, tmp, {
+        extractImpl: async (input, opts) => {
+          inputs.push(input); return mockExtract(input, opts);
+        },
+        classifyImpl: mockClassify });
+      const row = await az.analyzeEpisode(1);
+      check('retained copy: analysis reads local file, never /media proxy',
+        row.status === 'done' && inputs.length > 0 &&
+        inputs.every((i) => i === local), JSON.stringify(inputs));
+      check('retained copy: local file + marker removed after analysis',
+        !fs.existsSync(local) && !uploads.isB2BackedLocal(tmp, 'ep1.mp4'));
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // unmarked local-only file -> sole copy, never deleted
+    {
+      const db = freshDb();
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nirav-retain-'));
+      const local = path.join(tmp, 'ep1.mp4');
+      fs.writeFileSync(local, Buffer.alloc(1024, 7));
+      const az = mk(db, tmp, { extractImpl: mockExtract,
+        classifyImpl: mockClassify });
+      const row = await az.analyzeEpisode(1);
+      check('local-only copy survives completed analysis (sole copy)',
+        row.status === 'done' && fs.existsSync(local));
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // failed analysis -> retained copy kept for a local retry
+    {
+      const db = freshDb();
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nirav-retain-'));
+      const local = path.join(tmp, 'ep1.mp4');
+      fs.writeFileSync(local, Buffer.alloc(1024, 7));
+      uploads.markB2Backed(tmp, 'ep1.mp4');
+      const az = mk(db, tmp, { extractImpl: mockExtract,
+        classifyImpl: async () => {
+          const e = new Error('Gemini HTTP 429'); e.status = 429; throw e;
+        } });
+      const row = await az.analyzeEpisode(1);
+      check('failed analysis keeps retained copy for retry',
+        row.status === 'failed' && fs.existsSync(local) &&
+        uploads.isB2BackedLocal(tmp, 'ep1.mp4'), JSON.stringify(row));
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // TTL sweep: fresh copy kept, stale copy removed, unmarked kept
+    {
+      const db = freshDb();
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nirav-retain-'));
+      fs.writeFileSync(path.join(tmp, 'ep1.mp4'), Buffer.alloc(64, 1));
+      uploads.markB2Backed(tmp, 'ep1.mp4');
+      fs.writeFileSync(path.join(tmp, 'only.mp4'), Buffer.alloc(64, 2));
+      const az = mk(db, tmp, { extractImpl: mockExtract,
+        classifyImpl: mockClassify });
+      check('sweep keeps fresh retained copy',
+        az.sweepRetainedLocal(Date.now()) === 0 &&
+        fs.existsSync(path.join(tmp, 'ep1.mp4')));
+      check('sweep removes stale retained copy, never unmarked files',
+        az.sweepRetainedLocal(Date.now() + 49 * 60 * 60 * 1000) === 1 &&
+        !fs.existsSync(path.join(tmp, 'ep1.mp4')) &&
+        fs.existsSync(path.join(tmp, 'only.mp4')));
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   }
 
   // real ffmpeg extraction (skipped where ffmpeg is absent)
