@@ -512,7 +512,7 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'OPTIONS') return send(res, 200, { ok: true });
     if (p === '/' || p === '/api/health') {
-      return send(res, 200, { service: 'nirav-anime-server', status: 'ok', version: '1.0.0',
+      return send(res, 200, { service: 'nirav-anime-server', status: 'ok', version: '1.1.0',
         setupRequired: db.prepare('SELECT COUNT(*) c FROM admins').get().c === 0,
         maintenance: getSetting('maintenance_mode', '0') === '1',
         push: { configured: fcm.configured(),
